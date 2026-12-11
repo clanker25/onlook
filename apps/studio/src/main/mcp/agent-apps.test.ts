@@ -1,0 +1,797 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import type { AgentAppId } from '@studio/events';
+import {
+  agentAppPaths,
+  agentAppRow,
+  ANTIGRAVITY_ALLOW,
+  checkAgentApp,
+  CLAUDE_CODE_ALLOW,
+  CLAUDE_CONNECTORS,
+  claudeConnectorLink,
+  claudeSignIn,
+  CODEX_APPROVAL_LINE,
+  codexSignIn,
+  connectAgentApp,
+  noteClaudeConnectorHeard,
+  removeAgentApp,
+  signInAgentApp,
+  HOSTED_ORIGIN,
+  type AgentAppHost,
+  type LocalAppId,
+} from './agent-apps.js';
+
+const HOSTED = 'https://onlook.example/mcp';
+const LOCAL = 'http://127.0.0.1:47820/mcp';
+const LOCAL_URL = `http://127.0.0.1:47820/mcp/${'a'.repeat(32)}`;
+const OTHER_INSTALL_URL = `http://localhost:5000/mcp/${'b'.repeat(32)}`;
+const BRIDGE = { command: '/usr/local/bin/node', args: ['/any/install/state/mcp-bridge.mjs'] };
+
+const homes: string[] = [];
+afterEach(() => {
+  for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
+});
+
+function write(path: string, value: unknown): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, typeof value === 'string' ? value : JSON.stringify(value));
+}
+
+const json = (path: string): Record<string, any> => JSON.parse(readFileSync(path, 'utf8')) as Record<string, any>;
+
+function codexTableOf(text: string): string | undefined {
+  return /\[mcp_servers\.onlook\]\n[^[]*/.exec(text)?.[0];
+}
+
+interface Fake {
+  host: AgentAppHost;
+  paths: ReturnType<typeof agentAppPaths>;
+  calls: string[];
+  signIns: string[];
+  opened: string[];
+  installed: Set<string>;
+  /** Apps whose CLI holds a sign-in to the hosted server. */
+  signedIn: Set<'claude' | 'codex'>;
+  /** Apps whose sign-in command is still running. */
+  live: Set<AgentAppId>;
+  failing: Set<string>;
+  /** Apps the local server has no approval for. */
+  unapproved: Set<LocalAppId>;
+  revoked: LocalAppId[];
+  expected: LocalAppId[];
+}
+
+/** Each CLI does to its own file what the real one does, so a test reads the files, never the calls alone. */
+function fake(options: { hostedUrl?: string | undefined; localUrl?: string | undefined; hasTerminal?: boolean } = {}): Fake {
+  const home = mkdtempSync(join(tmpdir(), 'agent-apps-'));
+  homes.push(home);
+  const paths = agentAppPaths({ home });
+  const state: Fake = { host: undefined as never, paths, calls: [], signIns: [], opened: [], installed: new Set(['claude', 'codex', 'agy', 'Claude.app', 'Antigravity.app']), signedIn: new Set(), live: new Set(), failing: new Set(), unapproved: new Set(), revoked: [], expected: [] };
+  const claude = (args: readonly string[]): { code: number; out: string } => {
+    const file = agentAppPaths({ home }).claudeJson;
+    const root = existsSync(file) ? json(file) : {};
+    const servers = (root['mcpServers'] ?? {}) as Record<string, unknown>;
+    if (args[1] === 'get') return { code: 0, out: `onlook:\n  Status: ${state.signedIn.has('claude') ? '✓ Connected' : '! Needs authentication'}\n` };
+    if (args[1] !== 'logout') {
+      state.signedIn.delete('claude');
+      return { code: 0, out: '' };
+    }
+    if (args[1] === 'add') {
+      if (args[6]! in servers) return { code: 1, out: '' };
+      servers[args[6]!] = { type: 'http', url: args[7] };
+    } else if (args[1] === 'add-json') {
+      if (args[4]! in servers) return { code: 1, out: '' };
+      servers[args[4]!] = JSON.parse(args[5]!);
+    } else if (args[1] === 'remove') {
+      if (!(args[4]! in servers)) return { code: 1, out: '' };
+      delete servers[args[4]!];
+    }
+    write(file, { ...root, mcpServers: servers });
+    return { code: 0, out: '' };
+  };
+  const codexText = (): string => (existsSync(paths.codexConfig) ? readFileSync(paths.codexConfig, 'utf8') : '');
+  const codex = (args: readonly string[]): { code: number; out: string } => {
+    const text = codexText();
+    const table = codexTableOf(text);
+    if (args[1] === 'list') return { code: 0, out: JSON.stringify(table === undefined ? [] : [{ name: 'onlook', auth_status: state.signedIn.has('codex') ? 'o_auth' : 'not_logged_in' }]) };
+    if (args[1] !== 'logout') state.signedIn.delete('codex');
+    if (args[1] === 'remove') {
+      if (table === undefined) return { code: 1, out: '' };
+      write(paths.codexConfig, text.replace(table, ''));
+      return { code: 0, out: '' };
+    }
+    const mode = /default_tools_approval_mode = "(\w+)"/.exec(table ?? '')?.[1];
+    return { code: table !== undefined && (mode === undefined || ['auto', 'prompt', 'writes', 'approve'].includes(mode)) ? 0 : 1, out: '' };
+  };
+  state.host = {
+    places: { home },
+    hostedUrl: 'hostedUrl' in options ? options.hostedUrl : HOSTED,
+    localUrl: 'localUrl' in options ? options.localUrl : LOCAL,
+    signIns: {
+      isApproved: (id) => !state.unapproved.has(id),
+      revoke: (id) => {
+        state.revoked.push(id);
+        state.unapproved.add(id);
+      },
+      expectConnect: (id) => {
+        state.expected.push(id);
+      },
+    },
+    hasTerminal: options.hasTerminal ?? true,
+    find: (bin) => (state.installed.has(bin) ? `/bin/${bin}` : undefined),
+    hasApp: (bundle) => state.installed.has(bundle),
+    records: join(home, '.onlook-records'),
+    run: (bin, args) => {
+      state.calls.push([bin, ...args.slice(0, 2)].join(' '));
+      if (state.failing.has(bin)) return Promise.resolve({ code: 1, out: '' });
+      return Promise.resolve(bin === 'claude' ? claude(args) : codex(args));
+    },
+    startSignIn: (id, bin, args, { answers }) => {
+      state.signIns.push(`${id}: ${[bin, ...args].join(' ')}${answers ? ' (answered)' : ''}`);
+      if (state.failing.has(bin)) return { exited: Promise.resolve(1) };
+      state.live.add(id);
+      if (bin === 'codex' || args[1] === 'add') {
+        const text = codexText();
+        const table = codexTableOf(text);
+        write(paths.codexConfig, `${table === undefined ? text : text.replace(table, '')}[mcp_servers.onlook]\nurl = "${args[4]!}"\n`);
+      }
+      return { exited: new Promise<number>(() => {}) };
+    },
+    stopSignIn: (id) => {
+      state.live.delete(id);
+    },
+    isSigningIn: (id) => state.live.has(id),
+    open: (target) => {
+      state.opened.push(target);
+      return Promise.resolve(!state.failing.has('open'));
+    },
+    wait: () => Promise.resolve(),
+  };
+  return state;
+}
+
+describe('Claude Code', () => {
+  test('connect adds the local server’s plain address through the CLI and its allow rule, keeping the person’s other rules, then starts a sign-in Onlook answers', async () => {
+    const app = fake();
+    write(app.paths.claudeSettings, { permissions: { allow: ['Bash(ls:*)'] }, theme: 'dark' });
+    expect(await connectAgentApp(app.host, { id: 'claude-code' })).toMatchObject({ ok: true, row: { entry: 'current' } });
+    expect(json(app.paths.claudeJson)['mcpServers']['onlook']).toEqual({ type: 'http', url: LOCAL });
+    expect(json(app.paths.claudeSettings)).toEqual({ permissions: { allow: ['Bash(ls:*)', CLAUDE_CODE_ALLOW] }, theme: 'dark' });
+    expect(app.signIns).toEqual(['claude-code: claude mcp login onlook --no-browser (answered)']);
+    expect(app.expected).toEqual([]);
+  });
+
+  test('a second connect of a signed-in app changes nothing, calls no CLI and starts no sign-in', async () => {
+    const app = fake();
+    await connectAgentApp(app.host, { id: 'claude-code' });
+    const before = readFileSync(app.paths.claudeSettings, 'utf8');
+    app.calls.length = 0;
+    app.signIns.length = 0;
+    expect((await connectAgentApp(app.host, { id: 'claude-code' })).ok).toBe(true);
+    expect([...app.calls, ...app.signIns]).toEqual([]);
+    expect(readFileSync(app.paths.claudeSettings, 'utf8')).toBe(before);
+  });
+
+  test('an entry for a token address, another install, or the hosted server reads stale and connect quietly replaces it with the plain local one', async () => {
+    for (const url of [LOCAL_URL, OTHER_INSTALL_URL, 'http://localhost:5000/mcp', HOSTED, `${HOSTED_ORIGIN}/mcp`]) {
+      for (const hostedUrl of [HOSTED, undefined]) {
+        if (url === HOSTED && hostedUrl === undefined) continue;
+        const app = fake({ hostedUrl });
+        write(app.paths.claudeJson, { mcpServers: { onlook: { type: 'http', url } } });
+        expect(agentAppRow(app.host, 'claude-code').entry).toBe('stale');
+        expect((await connectAgentApp(app.host, { id: 'claude-code' })).ok).toBe(true);
+        expect(json(app.paths.claudeJson)['mcpServers']['onlook']['url']).toBe(LOCAL);
+      }
+    }
+  });
+
+  test('with the cloud off it still connects, and with the local server down it reads no-server whatever the cloud says', async () => {
+    const off = fake({ hostedUrl: undefined });
+    expect(agentAppRow(off.host, 'claude-code').blocker).toBeUndefined();
+    expect((await connectAgentApp(off.host, { id: 'claude-code' })).ok).toBe(true);
+    const down = fake({ localUrl: undefined });
+    expect(agentAppRow(down.host, 'claude-code').blocker).toBe('no-server');
+    expect(await connectAgentApp(down.host, { id: 'claude-code' })).toMatchObject({ ok: false, failure: 'no-server' });
+    expect(down.calls).toEqual([]);
+  });
+
+  test('a current entry Onlook no longer approves gets a new sign-in on connect, and reads signed out without asking the CLI', async () => {
+    const app = fake();
+    await connectAgentApp(app.host, { id: 'claude-code' });
+    app.live.clear();
+    app.signedIn.add('claude');
+    app.unapproved.add('claude-code');
+    app.calls.length = 0;
+    expect(await checkAgentApp(app.host, 'claude-code')).toBe('signed-out');
+    expect(app.calls).toEqual([]);
+    app.signIns.length = 0;
+    expect((await connectAgentApp(app.host, { id: 'claude-code' })).ok).toBe(true);
+    expect(app.signIns).toEqual(['claude-code: claude mcp login onlook --no-browser (answered)']);
+  });
+
+  test('an onlook entry Onlook did not write is left alone unless the person asks to replace it', async () => {
+    const app = fake();
+    write(app.paths.claudeJson, { mcpServers: { onlook: { type: 'http', url: 'https://example.com/mcp' } } });
+    expect(await connectAgentApp(app.host, { id: 'claude-code' })).toMatchObject({ ok: false, failure: 'foreign' });
+    expect(json(app.paths.claudeJson)['mcpServers']['onlook']['url']).toBe('https://example.com/mcp');
+    expect((await connectAgentApp(app.host, { id: 'claude-code', replace: true })).ok).toBe(true);
+  });
+
+  test('settings that do not parse stop the connect before the CLI runs', async () => {
+    const app = fake();
+    write(app.paths.claudeSettings, '{ "permissions": ');
+    expect(await connectAgentApp(app.host, { id: 'claude-code' })).toMatchObject({ ok: false, failure: 'unreadable' });
+    expect([...app.calls, ...app.signIns]).toEqual([]);
+    expect(readFileSync(app.paths.claudeSettings, 'utf8')).toBe('{ "permissions": ');
+  });
+
+  test('the check is Claude Code’s own status line, once its sign-in has stopped running', async () => {
+    const app = fake();
+    await connectAgentApp(app.host, { id: 'claude-code' });
+    app.calls.length = 0;
+    expect(await checkAgentApp(app.host, 'claude-code')).toBe('pending');
+    expect(app.calls).toEqual([]);
+    app.live.clear();
+    expect(await checkAgentApp(app.host, 'claude-code')).toBe('signed-out');
+    app.signedIn.add('claude');
+    expect(await checkAgentApp(app.host, 'claude-code')).toBe('signed-in');
+  });
+
+  test('remove signs Claude Code out, then takes out Onlook’s entry and rule and nothing else', async () => {
+    const app = fake();
+    write(app.paths.claudeSettings, { permissions: { allow: ['Bash(ls:*)'] } });
+    await connectAgentApp(app.host, { id: 'claude-code' });
+    app.signedIn.add('claude');
+    app.calls.length = 0;
+    expect(await removeAgentApp(app.host, 'claude-code')).toMatchObject({ ok: true, row: { entry: 'none' } });
+    expect(app.calls).toEqual(['claude mcp get', 'claude mcp logout', 'claude mcp remove']);
+    expect(app.signedIn.has('claude')).toBe(false);
+    expect(app.revoked).toEqual(['claude-code']);
+    expect(json(app.paths.claudeSettings)).toEqual({ permissions: { allow: ['Bash(ls:*)'] } });
+  });
+
+  test('remove signs Claude Code out only when its check says it is signed in', async () => {
+    for (const status of ['! Needs authentication', '✗ Failed to connect']) {
+      const app = fake();
+      await connectAgentApp(app.host, { id: 'claude-code' });
+      const host: AgentAppHost = { ...app.host, run: (bin, args) => (args[1] === 'get' ? Promise.resolve({ code: 0, out: `onlook:\n  Status: ${status}\n` }) : app.host.run(bin, args)) };
+      app.calls.length = 0;
+      expect((await removeAgentApp(host, 'claude-code')).ok).toBe(true);
+      expect(app.calls).toEqual(['claude mcp remove']);
+    }
+  });
+
+  test('a settings file that no longer parses stops the remove before any CLI runs', async () => {
+    const app = fake();
+    await connectAgentApp(app.host, { id: 'claude-code' });
+    write(app.paths.claudeSettings, '{ "permissions": ');
+    app.calls.length = 0;
+    expect(await removeAgentApp(app.host, 'claude-code')).toMatchObject({ ok: false, failure: 'unreadable', row: { entry: 'current' } });
+    expect(app.calls).toEqual([]);
+  });
+
+  test('where no terminal can run its sign-in, connect starts none and the row offers none', async () => {
+    const app = fake({ hasTerminal: false });
+    expect((await connectAgentApp(app.host, { id: 'claude-code' })).ok).toBe(true);
+    expect(app.signIns).toEqual([]);
+    expect(agentAppRow(app.host, 'claude-code').canSignIn).toBe(false);
+    expect(await signInAgentApp(app.host, 'claude-code')).toMatchObject({ ok: false });
+    expect(app.signIns).toEqual([]);
+  });
+
+  test('remove of an old local entry has no sign-in to undo', async () => {
+    const app = fake();
+    write(app.paths.claudeJson, { mcpServers: { onlook: { type: 'http', url: LOCAL_URL } } });
+    expect((await removeAgentApp(app.host, 'claude-code')).ok).toBe(true);
+    expect(app.calls).toEqual(['claude mcp remove']);
+  });
+
+  test('remove leaves an onlook entry Onlook did not write, and its rule', async () => {
+    const app = fake();
+    write(app.paths.claudeJson, { mcpServers: { onlook: { type: 'stdio', command: 'their-server' } } });
+    write(app.paths.claudeSettings, { permissions: { allow: [CLAUDE_CODE_ALLOW] } });
+    expect((await removeAgentApp(app.host, 'claude-code')).ok).toBe(true);
+    expect(app.calls).toEqual([]);
+    expect(json(app.paths.claudeSettings)['permissions']['allow']).toEqual([CLAUDE_CODE_ALLOW]);
+  });
+
+  test('a settings file reached through a link is written through it', async () => {
+    const app = fake();
+    const real = join(app.host.places.home, 'dotfiles', 'settings.json');
+    write(real, { permissions: { allow: [] } });
+    mkdirSync(dirname(app.paths.claudeSettings), { recursive: true });
+    symlinkSync(real, app.paths.claudeSettings);
+    await connectAgentApp(app.host, { id: 'claude-code' });
+    expect(json(real)['permissions']['allow']).toEqual([CLAUDE_CODE_ALLOW]);
+  });
+});
+
+describe('Codex', () => {
+  test('connect adds the plain local address with the CLI’s own add, whose browser sign-in Onlook approves, then approves its tools in Onlook’s own table', async () => {
+    const app = fake();
+    write(app.paths.codexConfig, 'model = "gpt-5"\n\n[mcp_servers.other]\ncommand = "x"\n');
+    expect((await connectAgentApp(app.host, { id: 'codex' })).ok).toBe(true);
+    const text = readFileSync(app.paths.codexConfig, 'utf8');
+    expect(codexTableOf(text)).toBe(`[mcp_servers.onlook]\n${CODEX_APPROVAL_LINE}\nurl = "${LOCAL}"\n`);
+    expect(text.startsWith('model = "gpt-5"\n\n[mcp_servers.other]\ncommand = "x"\n')).toBe(true);
+    expect(app.signIns).toEqual([`codex: codex mcp add onlook --url ${LOCAL}`]);
+    expect(app.expected).toEqual(['codex']);
+  });
+
+  test('an add that ends before it writes the entry fails the connect and puts back the table it replaced', async () => {
+    const app = fake();
+    const theirs = '[mcp_servers.onlook]\ncommand = "their-server"\n';
+    write(app.paths.codexConfig, theirs);
+    const host: AgentAppHost = { ...app.host, startSignIn: () => ({ exited: Promise.resolve(1) }) };
+    expect(await connectAgentApp(host, { id: 'codex', replace: true })).toMatchObject({ ok: false, failure: 'cli-failed' });
+    expect(readFileSync(app.paths.codexConfig, 'utf8')).toContain('command = "their-server"');
+  });
+
+  test('a reconnect from an old local entry puts the approval back, because the CLI rewrites the whole table', async () => {
+    const app = fake();
+    write(app.paths.codexConfig, `[mcp_servers.onlook]\n${CODEX_APPROVAL_LINE}\nurl = "${LOCAL_URL}"\n`);
+    expect(agentAppRow(app.host, 'codex').entry).toBe('stale');
+    expect((await connectAgentApp(app.host, { id: 'codex' })).ok).toBe(true);
+    expect(codexTableOf(readFileSync(app.paths.codexConfig, 'utf8'))).toContain(CODEX_APPROVAL_LINE);
+    expect(app.calls).toContain('codex mcp remove');
+  });
+
+  test('when Codex refuses the approved file, Onlook puts back the file as the CLI left it', async () => {
+    const app = fake();
+    const host: AgentAppHost = { ...app.host, run: (bin, args) => (args[1] === 'get' ? Promise.resolve({ code: 1, out: '' }) : app.host.run(bin, args)) };
+    expect(await connectAgentApp(host, { id: 'codex' })).toMatchObject({ ok: false, failure: 'cli-failed' });
+    expect(readFileSync(app.paths.codexConfig, 'utf8')).not.toContain(CODEX_APPROVAL_LINE);
+  });
+
+  test('a connected Codex with its approval reads current without a CLI call', async () => {
+    const app = fake();
+    await connectAgentApp(app.host, { id: 'codex' });
+    app.calls.length = 0;
+    app.signIns.length = 0;
+    expect(agentAppRow(app.host, 'codex').entry).toBe('current');
+    expect((await connectAgentApp(app.host, { id: 'codex' })).ok).toBe(true);
+    expect([...app.calls, ...app.signIns]).toEqual([]);
+  });
+
+  test('sign-in runs Codex’s own login with no browser, answered by Onlook with no approval left open; with no terminal Onlook can hold, its one browser tab is approved instead', async () => {
+    for (const hasTerminal of [true, false]) {
+      const app = fake({ hasTerminal });
+      await connectAgentApp(app.host, { id: 'codex' });
+      app.signIns.length = 0;
+      app.expected.length = 0;
+      expect((await signInAgentApp(app.host, 'codex')).ok).toBe(true);
+      expect(app.signIns).toEqual([hasTerminal ? 'codex: codex mcp login onlook --no-browser (answered)' : 'codex: codex mcp login onlook']);
+      expect(app.expected).toEqual(hasTerminal ? [] : ['codex']);
+    }
+  });
+
+  test('remove signs Codex out only when its check says it is signed in', async () => {
+    for (const signedIn of [true, false]) {
+      const app = fake();
+      await connectAgentApp(app.host, { id: 'codex' });
+      if (signedIn) app.signedIn.add('codex');
+      app.calls.length = 0;
+      expect((await removeAgentApp(app.host, 'codex')).ok).toBe(true);
+      expect(app.calls).toEqual(signedIn ? ['codex mcp list', 'codex mcp logout', 'codex mcp remove'] : ['codex mcp list', 'codex mcp remove']);
+      expect(readFileSync(app.paths.codexConfig, 'utf8')).not.toContain('onlook');
+      expect(app.revoked).toEqual(['codex']);
+    }
+  });
+
+  test('a logout that fails stops the remove with the entry still there', async () => {
+    const app = fake();
+    await connectAgentApp(app.host, { id: 'codex' });
+    app.signedIn.add('codex');
+    const host: AgentAppHost = { ...app.host, run: (bin, args) => (args[1] === 'logout' ? Promise.resolve({ code: 1, out: '' }) : app.host.run(bin, args)) };
+    expect(await removeAgentApp(host, 'codex')).toMatchObject({ ok: false, failure: 'cli-failed', row: { entry: 'current' } });
+  });
+
+  test('a check that cannot answer runs no logout', async () => {
+    const app = fake();
+    await connectAgentApp(app.host, { id: 'codex' });
+    const host: AgentAppHost = { ...app.host, run: (bin, args) => (args[1] === 'list' ? Promise.resolve({ code: 0, out: '[{"name":"onlook","auth_status":"unsupported"}]' }) : app.host.run(bin, args)) };
+    app.calls.length = 0;
+    expect((await removeAgentApp(host, 'codex')).ok).toBe(true);
+    expect(app.calls).toEqual(['codex mcp remove']);
+  });
+
+  test('while its add is still waiting on the browser, Codex reads as signing in', async () => {
+    const app = fake();
+    await connectAgentApp(app.host, { id: 'codex' });
+    expect(await checkAgentApp(app.host, 'codex')).toBe('pending');
+  });
+});
+
+describe('Claude chat', () => {
+  test('connect opens Claude’s add-connector page for the hosted server and reads set up but not signed in until a hosted call arrives', async () => {
+    const app = fake();
+    expect(await connectAgentApp(app.host, { id: 'claude-desktop' })).toMatchObject({ ok: true, row: { entry: 'current' } });
+    expect(app.opened).toEqual([claudeConnectorLink(HOSTED)]);
+    expect(new URL(claudeConnectorLink(HOSTED)).searchParams.get('connectorUrl')).toBe(HOSTED);
+    expect(await checkAgentApp(app.host, 'claude-desktop')).toBe('signed-out');
+    noteClaudeConnectorHeard(app.host, HOSTED);
+    expect(await checkAgentApp(app.host, 'claude-desktop')).toBe('signed-in');
+  });
+
+  test('once Onlook has asked for the connector, connect and sign in open the connectors list, never a second add', async () => {
+    const app = fake();
+    await connectAgentApp(app.host, { id: 'claude-desktop' });
+    app.opened.length = 0;
+    expect((await connectAgentApp(app.host, { id: 'claude-desktop' })).ok).toBe(true);
+    expect((await signInAgentApp(app.host, 'claude-desktop')).ok).toBe(true);
+    expect(app.opened).toEqual([CLAUDE_CONNECTORS, CLAUDE_CONNECTORS]);
+  });
+
+  test('a connector asked for at another address reads out of date, and reconnect asks for the current one', async () => {
+    const app = fake();
+    write(join(app.host.records, 'claude-desktop.json'), { connector: 'heard', connectorUrl: 'https://older.example/mcp' });
+    expect(agentAppRow(app.host, 'claude-desktop').entry).toBe('stale');
+    expect(await checkAgentApp(app.host, 'claude-desktop')).toBe('signed-out');
+    expect(await connectAgentApp(app.host, { id: 'claude-desktop' })).toMatchObject({ ok: true, row: { entry: 'current' } });
+    expect(app.opened).toEqual([claudeConnectorLink(HOSTED)]);
+    expect(await checkAgentApp(app.host, 'claude-desktop')).toBe('signed-out');
+  });
+
+  test('a connector recorded before the address was kept reads as the current one', () => {
+    const app = fake();
+    write(join(app.host.records, 'claude-desktop.json'), { connector: 'added' });
+    expect(agentAppRow(app.host, 'claude-desktop').entry).toBe('current');
+  });
+
+  test('a hosted call heard at a new address moves the connector there', async () => {
+    const app = fake();
+    write(join(app.host.records, 'claude-desktop.json'), { connector: 'heard', connectorUrl: 'https://older.example/mcp' });
+    noteClaudeConnectorHeard(app.host, HOSTED);
+    expect(agentAppRow(app.host, 'claude-desktop').entry).toBe('current');
+    expect(await checkAgentApp(app.host, 'claude-desktop')).toBe('signed-in');
+  });
+
+  test('remove with nothing recorded on this computer still opens Claude’s connectors page', async () => {
+    const app = fake();
+    expect(await removeAgentApp(app.host, 'claude-desktop')).toMatchObject({ ok: true, row: { entry: 'none' } });
+    expect(app.opened).toEqual([CLAUDE_CONNECTORS]);
+  });
+
+  test('remove right after a revoke opens Claude’s connectors page, even with only the old desktop bridge here', async () => {
+    const app = fake();
+    write(app.paths.desktopConfig, { mcpServers: { onlook: BRIDGE } });
+    expect(await removeAgentApp(app.host, 'claude-desktop', { wasRevoked: true })).toMatchObject({ ok: true, row: { entry: 'none' } });
+    expect(app.opened).toEqual([CLAUDE_CONNECTORS]);
+  });
+
+  test('remove of only the old desktop bridge opens no Claude page', async () => {
+    const app = fake();
+    write(app.paths.desktopConfig, { mcpServers: { onlook: BRIDGE } });
+    expect(await removeAgentApp(app.host, 'claude-desktop')).toMatchObject({ ok: true, row: { entry: 'none' } });
+    expect(app.opened).toEqual([]);
+  });
+
+  test('connect takes the old bridge out of Claude’s desktop file and keeps its other servers', async () => {
+    const app = fake();
+    write(app.paths.desktopConfig, { mcpServers: { files: { command: 'x' }, onlook: BRIDGE }, globalShortcut: 'Alt+Space' });
+    expect(agentAppRow(app.host, 'claude-desktop').entry).toBe('stale');
+    expect((await connectAgentApp(app.host, { id: 'claude-desktop' })).ok).toBe(true);
+    expect(json(app.paths.desktopConfig)).toEqual({ mcpServers: { files: { command: 'x' } }, globalShortcut: 'Alt+Space' });
+  });
+
+  test('a desktop file that does not parse is left as it is and does not stop the connect', async () => {
+    const app = fake();
+    write(app.paths.desktopConfig, '{ "mcpServers": ');
+    expect((await connectAgentApp(app.host, { id: 'claude-desktop' })).ok).toBe(true);
+    expect(readFileSync(app.paths.desktopConfig, 'utf8')).toBe('{ "mcpServers": ');
+  });
+
+  test('a browser that did not open records nothing', async () => {
+    const app = fake();
+    app.failing.add('open');
+    expect(await connectAgentApp(app.host, { id: 'claude-desktop' })).toMatchObject({ ok: false, failure: 'not-kept', row: { entry: 'none' } });
+  });
+
+  test('remove forgets the connector and opens Claude’s connectors page, where the person takes it out', async () => {
+    const app = fake();
+    await connectAgentApp(app.host, { id: 'claude-desktop' });
+    noteClaudeConnectorHeard(app.host, HOSTED);
+    app.opened.length = 0;
+    expect(await removeAgentApp(app.host, 'claude-desktop')).toMatchObject({ ok: true, row: { entry: 'none' } });
+    expect(app.opened).toEqual([CLAUDE_CONNECTORS]);
+  });
+});
+
+describe('Antigravity', () => {
+  test('connect writes the hosted server and the wildcard grant into each of its files that exists', async () => {
+    const app = fake();
+    write(app.paths.antigravityApp, { userSettings: { theme: 'dark' } });
+    write(app.paths.antigravityCli, { permissions: { allow: ['mcp(runtime/*)'] } });
+    expect((await connectAgentApp(app.host, { id: 'antigravity' })).ok).toBe(true);
+    expect(json(app.paths.antigravityServers)['mcpServers']['onlook']).toEqual({ serverUrl: HOSTED });
+    expect(json(app.paths.antigravityApp)['userSettings']).toEqual({ theme: 'dark', globalPermissionGrants: { allow: [ANTIGRAVITY_ALLOW] } });
+    expect(json(app.paths.antigravityCli)['permissions']['allow']).toEqual(['mcp(runtime/*)', ANTIGRAVITY_ALLOW]);
+  });
+
+  test('a grants file it does not have yet is not created', async () => {
+    const app = fake();
+    await connectAgentApp(app.host, { id: 'antigravity' });
+    expect(existsSync(app.paths.antigravityApp)).toBe(false);
+    expect(existsSync(app.paths.antigravityCli)).toBe(false);
+  });
+
+  test('an unreadable grants file stops the connect before the server is written', async () => {
+    const app = fake();
+    write(app.paths.antigravityApp, 'not json');
+    expect(await connectAgentApp(app.host, { id: 'antigravity' })).toMatchObject({ ok: false, failure: 'unreadable' });
+    expect(existsSync(app.paths.antigravityServers)).toBe(false);
+  });
+
+  test('a sign-in in either the app’s store or the CLI’s counts, and one it can no longer use does not', async () => {
+    const [appStore, cliStore] = fake().paths.antigravityTokens;
+    for (const [store, token, answer] of [
+      [appStore, { refresh_token: 'r' }, 'signed-in'],
+      [cliStore, { access_token: 'a', expiry: '2099-01-01T00:00:00Z' }, 'signed-in'],
+      [appStore, { access_token: 'a', expiry: '2000-01-01T00:00:00Z' }, 'signed-out'],
+    ] as const) {
+      const app = fake();
+      await connectAgentApp(app.host, { id: 'antigravity' });
+      const path = store === appStore ? app.paths.antigravityTokens[0]! : app.paths.antigravityTokens[1]!;
+      write(path, { [HOSTED]: { token } });
+      expect(await checkAgentApp(app.host, 'antigravity')).toBe(answer);
+    }
+  });
+
+  test('signs in only inside Antigravity: Onlook neither offers a sign-in nor opens the app', async () => {
+    const app = fake();
+    await connectAgentApp(app.host, { id: 'antigravity' });
+    expect(agentAppRow(app.host, 'antigravity').canSignIn).toBe(false);
+    expect(await signInAgentApp(app.host, 'antigravity')).toMatchObject({ ok: false });
+    expect(app.opened).toEqual([]);
+  });
+
+  test('remove takes out the server, both grants and the hosted server’s sign-in from both stores, keeping other servers’ sign-ins', async () => {
+    const app = fake();
+    write(app.paths.antigravityApp, {});
+    write(app.paths.antigravityCli, {});
+    await connectAgentApp(app.host, { id: 'antigravity' });
+    const [appStore, cliStore] = app.paths.antigravityTokens;
+    write(appStore!, { [HOSTED]: { token: { refresh_token: 'r' } }, 'https://other.example/mcp': { token: { refresh_token: 'o' } } });
+    write(cliStore!, { [HOSTED]: { token: { refresh_token: 'r' } } });
+    expect((await removeAgentApp(app.host, 'antigravity')).ok).toBe(true);
+    expect(json(app.paths.antigravityServers)['mcpServers']).toEqual({});
+    expect(json(app.paths.antigravityApp)['userSettings']['globalPermissionGrants']['allow']).toEqual([]);
+    expect(json(app.paths.antigravityCli)['permissions']['allow']).toEqual([]);
+    expect(json(appStore!)).toEqual({ 'https://other.example/mcp': { token: { refresh_token: 'o' } } });
+    expect(json(cliStore!)).toEqual({});
+  });
+
+  test('a sign-in store that does not parse stops the remove before anything is taken out', async () => {
+    const app = fake();
+    write(app.paths.antigravityCli, {});
+    write(app.paths.antigravityServers, { mcpServers: { onlook: { command: 'theirs' } } });
+    await connectAgentApp(app.host, { id: 'antigravity', replace: true });
+    write(app.paths.antigravityTokens[0]!, 'not json');
+    const record = join(app.host.records, 'antigravity.json');
+    const before = [app.paths.antigravityServers, app.paths.antigravityCli, record].map((path) => readFileSync(path, 'utf8'));
+    expect(await removeAgentApp(app.host, 'antigravity')).toMatchObject({ ok: false, failure: 'unreadable' });
+    expect([app.paths.antigravityServers, app.paths.antigravityCli, record].map((path) => readFileSync(path, 'utf8'))).toEqual(before);
+  });
+
+  test('a sign-in to the hosted server stays when the entry removed was not pointing at it', async () => {
+    const app = fake();
+    write(app.paths.antigravityServers, { mcpServers: { onlook: { serverUrl: LOCAL_URL } } });
+    write(app.paths.antigravityTokens[0]!, { [HOSTED]: { token: { refresh_token: 'r' } } });
+    expect((await removeAgentApp(app.host, 'antigravity')).ok).toBe(true);
+    expect(json(app.paths.antigravityServers)['mcpServers']).toEqual({});
+    expect(json(app.paths.antigravityTokens[0]!)).toEqual({ [HOSTED]: { token: { refresh_token: 'r' } } });
+  });
+});
+
+describe('rows', () => {
+  test('a CLI app that is not installed is refused before any file is written', async () => {
+    const app = fake();
+    app.installed.clear();
+    expect(agentAppRow(app.host, 'claude-code')).toMatchObject({ isInstalled: false, blocker: 'not-installed' });
+    expect(await connectAgentApp(app.host, { id: 'claude-code' })).toMatchObject({ ok: false, failure: 'not-installed' });
+    expect(app.calls).toEqual([]);
+    expect(existsSync(app.paths.claudeSettings)).toBe(false);
+  });
+
+  test('an app uninstalled after it was connected says whether Remove can still take Onlook out', async () => {
+    const app = fake();
+    for (const id of ['claude-code', 'codex', 'antigravity'] as const) expect((await connectAgentApp(app.host, { id })).ok).toBe(true);
+    app.installed.clear();
+    for (const id of ['claude-code', 'codex'] as const) {
+      expect(agentAppRow(app.host, id)).toMatchObject({ entry: 'current', canRemove: false });
+      expect(await removeAgentApp(app.host, id)).toMatchObject({ ok: false, failure: 'not-installed' });
+    }
+    expect(agentAppRow(app.host, 'antigravity')).toMatchObject({ entry: 'current' });
+    expect(agentAppRow(app.host, 'antigravity').canRemove).toBeUndefined();
+    expect((await removeAgentApp(app.host, 'antigravity')).ok).toBe(true);
+  });
+
+  test('Antigravity that is not installed is refused before anything is written', async () => {
+    const app = fake();
+    app.installed.clear();
+    expect(await connectAgentApp(app.host, { id: 'antigravity' })).toMatchObject({ ok: false, failure: 'not-installed' });
+    expect(existsSync(app.paths.antigravityServers)).toBe(false);
+  });
+
+  test('Claude chat lives in the person’s Claude account, so it connects without the Claude app', async () => {
+    const app = fake();
+    app.installed.clear();
+    expect(agentAppRow(app.host, 'claude-desktop')).toMatchObject({ isInstalled: true });
+    expect(await connectAgentApp(app.host, { id: 'claude-desktop' })).toMatchObject({ ok: true, row: { entry: 'current' } });
+    expect(app.opened).toEqual([claudeConnectorLink(HOSTED)]);
+  });
+
+  test('while hosted MCP is off, the apps that need it write nothing, read signed in for nothing, and an old local entry still reads stale', async () => {
+    const app = fake({ hostedUrl: undefined });
+    write(app.paths.antigravityServers, { mcpServers: { onlook: { serverUrl: LOCAL_URL } } });
+    expect(agentAppRow(app.host, 'antigravity')).toMatchObject({ entry: 'stale', blocker: 'no-server' });
+    for (const id of ['claude-desktop', 'antigravity'] as const satisfies readonly AgentAppId[]) {
+      expect(await connectAgentApp(app.host, { id })).toMatchObject({ ok: false, failure: 'no-server' });
+      expect(await checkAgentApp(app.host, id)).toBe('signed-out');
+    }
+    expect([...app.calls, ...app.signIns]).toEqual([]);
+    expect(app.opened).toEqual([]);
+    expect(json(app.paths.antigravityServers)['mcpServers']['onlook']).toEqual({ serverUrl: LOCAL_URL });
+  });
+
+  test('an entry that is not Onlook’s current one is never asked whether it is signed in', async () => {
+    const app = fake();
+    write(app.paths.claudeJson, { mcpServers: { onlook: { type: 'http', url: LOCAL_URL } } });
+    expect(await checkAgentApp(app.host, 'claude-code')).toBe('signed-out');
+    expect(app.calls).toEqual([]);
+  });
+
+  test('a person’s own CLAUDE_CONFIG_DIR and CODEX_HOME are where Onlook looks', () => {
+    const paths = agentAppPaths({ home: '/h', claudeConfigDir: '/c', codexHome: '/x' });
+    expect([paths.claudeJson, paths.claudeSettings, paths.codexConfig]).toEqual(['/c/.claude.json', '/c/settings.json', '/x/config.toml']);
+  });
+});
+
+describe('whose entry it is', () => {
+  test('another address on the hosted server reads as Onlook’s old entry', () => {
+    const app = fake();
+    write(app.paths.antigravityServers, { mcpServers: { onlook: { serverUrl: 'https://onlook.example/mcp/older' } } });
+    expect(agentAppRow(app.host, 'antigravity').entry).toBe('stale');
+    write(app.paths.antigravityServers, { mcpServers: { onlook: { serverUrl: 'https://elsewhere.example/mcp' } } });
+    expect(agentAppRow(app.host, 'antigravity').entry).toBe('foreign');
+  });
+
+  test('any install’s bridge reads as Onlook’s old entry in every app', () => {
+    const app = fake();
+    write(app.paths.claudeJson, { mcpServers: { onlook: { type: 'stdio', ...BRIDGE } } });
+    write(app.paths.antigravityServers, { mcpServers: { onlook: BRIDGE } });
+    write(app.paths.codexConfig, `[mcp_servers.onlook]\ncommand = "/old/node"\nargs = ["${BRIDGE.args[0]}"]\n`);
+    write(app.paths.desktopConfig, { mcpServers: { onlook: BRIDGE } });
+    for (const id of ['claude-code', 'antigravity', 'codex', 'claude-desktop'] as const) expect(agentAppRow(app.host, id).entry).toBe('stale');
+  });
+
+  test('Claude Code’s legacy config file is where Onlook reads, writes and removes when it exists', async () => {
+    const app = fake();
+    const legacy = join(app.host.places.home, '.claude', '.config.json');
+    write(legacy, { numStartups: 1 });
+    expect((await connectAgentApp(app.host, { id: 'claude-code' })).ok).toBe(true);
+    expect(json(legacy)['mcpServers']['onlook']['url']).toBe(LOCAL);
+    expect(existsSync(join(app.host.places.home, '.claude.json'))).toBe(false);
+    expect(await removeAgentApp(app.host, 'claude-code')).toMatchObject({ ok: true, row: { entry: 'none' } });
+    expect(json(legacy)['mcpServers']).toEqual({});
+  });
+});
+
+describe('what Remove gives back', () => {
+  const theirs = { type: 'stdio', command: 'their-server', args: ['--port', '9'], env: { KEY: 'k' } };
+
+  test('Claude Code: the entry Replace took comes back on Remove', async () => {
+    const app = fake();
+    write(app.paths.claudeJson, { mcpServers: { onlook: theirs } });
+    expect((await connectAgentApp(app.host, { id: 'claude-code', replace: true })).ok).toBe(true);
+    expect(json(app.paths.claudeJson)['mcpServers']['onlook']['url']).toBe(LOCAL);
+    expect(await removeAgentApp(app.host, 'claude-code')).toMatchObject({ ok: true, row: { entry: 'foreign' } });
+    expect(json(app.paths.claudeJson)['mcpServers']['onlook']).toEqual(theirs);
+  });
+
+  test('Claude Code: a Replace whose add fails puts the person’s entry straight back', async () => {
+    const app = fake();
+    write(app.paths.claudeJson, { mcpServers: { onlook: theirs } });
+    const host: AgentAppHost = { ...app.host, run: (bin, args) => (args[1] === 'add' ? Promise.resolve({ code: 1, out: '' }) : app.host.run(bin, args)) };
+    expect(await connectAgentApp(host, { id: 'claude-code', replace: true })).toMatchObject({ ok: false, failure: 'cli-failed' });
+    expect(json(app.paths.claudeJson)['mcpServers']['onlook']).toEqual(theirs);
+  });
+
+  test('Codex: the table Replace took, with its sub-tables, comes back on Remove', async () => {
+    const app = fake();
+    const block = '[mcp_servers.onlook]\ncommand = "their-server"\n\n[mcp_servers.onlook.env]\nKEY = "k"\n';
+    write(app.paths.codexConfig, `model = "gpt-5"\n\n${block}`);
+    expect((await connectAgentApp(app.host, { id: 'codex', replace: true })).ok).toBe(true);
+    expect(readFileSync(app.paths.codexConfig, 'utf8')).toContain(LOCAL);
+    expect((await removeAgentApp(app.host, 'codex')).ok).toBe(true);
+    const text = readFileSync(app.paths.codexConfig, 'utf8');
+    expect(text).toContain('model = "gpt-5"');
+    expect(text).toContain(block);
+    expect(text).not.toContain(LOCAL);
+  });
+
+  test('Claude chat: the desktop entry the old bridge replaced comes back when the bridge comes out', async () => {
+    const app = fake();
+    write(app.paths.desktopConfig, { mcpServers: { onlook: BRIDGE } });
+    write(join(app.host.records, 'claude-desktop.json'), { replaced: { json: theirs } });
+    expect((await connectAgentApp(app.host, { id: 'claude-desktop' })).ok).toBe(true);
+    expect(json(app.paths.desktopConfig)['mcpServers']['onlook']).toEqual(theirs);
+  });
+
+  test('Antigravity: the entry Replace took comes back on Remove', async () => {
+    const app = fake();
+    write(app.paths.antigravityServers, { mcpServers: { onlook: { serverUrl: 'https://example.com/mcp' } } });
+    expect((await connectAgentApp(app.host, { id: 'antigravity', replace: true })).ok).toBe(true);
+    expect((await removeAgentApp(app.host, 'antigravity')).ok).toBe(true);
+    expect(json(app.paths.antigravityServers)['mcpServers']['onlook']).toEqual({ serverUrl: 'https://example.com/mcp' });
+  });
+
+  test('an allow rule the person had before Onlook connected stays after Remove', async () => {
+    const app = fake();
+    write(app.paths.claudeSettings, { permissions: { allow: [CLAUDE_CODE_ALLOW] } });
+    write(app.paths.antigravityCli, { permissions: { allow: [ANTIGRAVITY_ALLOW] } });
+    for (const id of ['claude-code', 'antigravity'] as const) {
+      await connectAgentApp(app.host, { id });
+      expect((await removeAgentApp(app.host, id)).ok).toBe(true);
+    }
+    expect(json(app.paths.claudeSettings)['permissions']['allow']).toEqual([CLAUDE_CODE_ALLOW]);
+    expect(json(app.paths.antigravityCli)['permissions']['allow']).toEqual([ANTIGRAVITY_ALLOW]);
+  });
+
+  test('with no Onlook entry, Remove leaves an allow rule Onlook never added', async () => {
+    const app = fake();
+    write(app.paths.antigravityApp, { userSettings: { globalPermissionGrants: { allow: [ANTIGRAVITY_ALLOW] } } });
+    expect((await removeAgentApp(app.host, 'antigravity')).ok).toBe(true);
+    expect(json(app.paths.antigravityApp)['userSettings']['globalPermissionGrants']['allow']).toEqual([ANTIGRAVITY_ALLOW]);
+  });
+});
+
+describe('reading an app’s own sign-in check', () => {
+  test('Claude Code: its status line, as `claude mcp get` prints it', () => {
+    expect(claudeSignIn('onlook:\n  Scope: User config (available in all your projects)\n  Status: ! Needs authentication\n  Type: http\n')).toBe('signed-out');
+    expect(claudeSignIn('onlook:\n  Status: ✓ Connected\n')).toBe('signed-in');
+    expect(claudeSignIn('onlook:\n  Status: ✗ Failed to connect\n')).toBe('unknown');
+    expect(claudeSignIn('No MCP server named "onlook".')).toBe('unknown');
+  });
+
+  test('Codex: the auth status `codex mcp list --json` gives Onlook’s server', () => {
+    expect(codexSignIn('[{"name":"other","auth_status":"o_auth"},{"name":"onlook","auth_status":"o_auth"}]')).toBe('signed-in');
+    expect(codexSignIn('[{"name":"onlook","auth_status":"not_logged_in"}]')).toBe('signed-out');
+    expect(codexSignIn('[{"name":"onlook","auth_status":"unsupported"}]')).toBe('unknown');
+    expect(codexSignIn('[]')).toBe('unknown');
+    expect(codexSignIn('not json')).toBe('unknown');
+  });
+});
+
+describe('failures', () => {
+  test('when Codex refuses the approved file, Onlook takes out only its own line and keeps what Codex wrote meanwhile', async () => {
+    const app = fake();
+    const host: AgentAppHost = {
+      ...app.host,
+      run: (bin, args) => {
+        if (args[1] !== 'get') return app.host.run(bin, args);
+        write(app.paths.codexConfig, `${readFileSync(app.paths.codexConfig, 'utf8')}\n[projects."/work"]\ntrust_level = "trusted"\n`);
+        return Promise.resolve({ code: 1, out: '' });
+      },
+    };
+    expect(await connectAgentApp(host, { id: 'codex' })).toMatchObject({ ok: false, failure: 'cli-failed' });
+    const text = readFileSync(app.paths.codexConfig, 'utf8');
+    expect(text).not.toContain(CODEX_APPROVAL_LINE);
+    expect(text).toContain('trust_level = "trusted"');
+    expect(text).toContain(LOCAL);
+  });
+
+  test('a settings folder Onlook may not write lands as a failed row, not a thrown call', async () => {
+    const app = fake();
+    const folder = dirname(app.paths.antigravityServers);
+    mkdirSync(folder, { recursive: true });
+    chmodSync(folder, 0o500);
+    try {
+      expect(await connectAgentApp(app.host, { id: 'antigravity' })).toMatchObject({ ok: false, failure: 'permission', row: { entry: 'none' } });
+    } finally {
+      chmodSync(folder, 0o700);
+    }
+  });
+});

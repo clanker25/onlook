@@ -1,0 +1,428 @@
+import { execFile, spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { app, shell } from 'electron';
+import { spawn as spawnPty, type IPty } from 'node-pty';
+import { AGENT_APP_IDS, IPC_EMIT, IPC_INVOKE, isAgentAppId, type AgentAppId, type AgentAppSignInEndCause, type AgentSignIn } from '@studio/events';
+import { claudeConfigLocation } from '../claude/config-dir.js';
+import { scrubStudioSession } from '../claude/env.js';
+import { envWithout } from '../env/child.js';
+import { devSwitches } from '../env/dev-switches.js';
+import { pathExecutable } from '../env/executable.js';
+import { userEnv, type Env } from '../env/shell-env.js';
+import { flagOn, whenFlagOn } from '../flags/index.js';
+import { handle } from '../ipc/bridge.js';
+import { log } from '../log/index.js';
+import { stateRoot } from '../state/root.js';
+import { broadcastToRenderers } from '../tabs/broadcast.js';
+import { agentAppRow, checkAgentApp, connectAgentApp, noteClaudeConnectorHeard, removeAgentApp, signInAgentApp, type AgentAppHost, type AgentAppPlaces, type LocalAppId, type LocalSignIns } from './agent-apps.js';
+import { appOfClient, CLAUDE_CODE_CLIENT, CODEX_CLIENT, type LocalAuth } from './local-auth.js';
+import type { ClientKind } from './clients.js';
+import type { AgentRelay } from '../cloud/client.js';
+
+const logger = log('mcp');
+const CLI_TIMEOUT_MS = 20_000;
+const SIGN_IN_TIMEOUT_MS = 10 * 60_000;
+const CHATGPT_CODEX = join('ChatGPT.app', 'Contents', 'Resources', 'codex-cli', 'bin', 'codex');
+
+function scratchHome(): string | undefined {
+  const home = devSwitches.agentAppsHome;
+  return home === undefined || home === '' ? undefined : home;
+}
+
+export function placesFor(env: Env): AgentAppPlaces {
+  const scratch = scratchHome();
+  if (scratch !== undefined) return { home: scratch };
+  const claude = claudeConfigLocation(env);
+  const codexHome = env['CODEX_HOME'];
+  return {
+    home: homedir(),
+    ...(claude.place === 'override' ? { claudeConfigDir: claude.dir } : {}),
+    ...(codexHome !== undefined && codexHome !== '' && !codexHome.startsWith(stateRoot()) ? { codexHome } : {}),
+  };
+}
+
+export function childEnv(env: Env, places: AgentAppPlaces): Env {
+  const base = envWithout(scrubStudioSession(env), ['CLAUDE_CONFIG_DIR', 'CODEX_HOME']);
+  return {
+    ...base,
+    HOME: places.home,
+    ...(places.claudeConfigDir === undefined ? {} : { CLAUDE_CONFIG_DIR: places.claudeConfigDir }),
+    ...(places.codexHome === undefined ? {} : { CODEX_HOME: places.codexHome }),
+  };
+}
+
+export function appFolders(home: string): string[] {
+  return [...(scratchHome() === undefined ? ['/Applications'] : []), join(home, 'Applications')];
+}
+
+const KEYCHAIN_COMMANDS: Record<'claude' | 'codex', readonly string[]> = { claude: ['login', 'logout', 'get', 'list'], codex: ['login', 'logout', 'list'] };
+
+/** Sign-ins live in the Keychain, which ignores HOME, so a scratch home runs none (undefined). */
+export function cliArgs(bin: 'claude' | 'codex', args: readonly string[], isScratch: boolean): string[] | undefined {
+  if (!isScratch) return [...args];
+  if (args[0] === 'mcp' && KEYCHAIN_COMMANDS[bin].includes(args[1] ?? '')) return undefined;
+  return bin === 'codex' ? ['-c', 'mcp_oauth_credentials_store="file"', ...args] : [...args];
+}
+
+/** The parts of a running sign-in the book reads: a child process, or a terminal Onlook holds for one. */
+export interface SignInChild {
+  stdout?: { on: (event: 'data', listener: (chunk: Buffer | string) => void) => unknown } | null;
+  stderr?: { on: (event: 'data', listener: (chunk: Buffer | string) => void) => unknown } | null;
+  exitCode: number | null;
+  signalCode: NodeJS.Signals | null;
+  kill(signal?: NodeJS.Signals): boolean;
+  /** Types into the terminal Onlook holds for the sign-in; absent for a plain child. */
+  write?: (data: string) => void;
+  once(event: 'error', listener: (error: Error) => void): unknown;
+  once(event: 'exit' | 'close', listener: (code: number | null) => void): unknown;
+}
+
+/** A sign-in that waits on the browser, with its input held open so it never reads an end of input. */
+export function spawnSignIn(path: string, args: readonly string[], options: { cwd: string; env: Env }): SignInChild {
+  return spawn(path, [...args], { cwd: options.cwd, env: options.env, stdio: ['pipe', 'pipe', 'pipe'] });
+}
+
+/** node-pty throws an error on its socket that nobody listens for, and a write can fail once the CLI has gone: neither may reach main uncaught. */
+export function holdTerminal(terminal: IPty): (data: string) => void {
+  (terminal as IPty & { on: (event: 'error', listener: (error: Error) => void) => void }).on('error', (error) => {
+    logger.warn('agent app sign-in terminal error', { error: error.message });
+  });
+  return (data) => {
+    try {
+      terminal.write(data);
+    } catch (error) {
+      logger.warn('agent app sign-in terminal not written', { error: error instanceof Error ? error.message : 'unknown' });
+    }
+  };
+}
+
+/** `--no-browser` sign-ins refuse without a terminal and read the pasted answer from it, so Onlook gives them one nobody types into. */
+export function spawnTerminalSignIn(path: string, args: readonly string[], options: { cwd: string; env: Env }): SignInChild {
+  const terminal = spawnPty(path, [...args], { name: 'xterm-color', cols: 1000, rows: 40, cwd: options.cwd, env: options.env });
+  const write = holdTerminal(terminal);
+  const stdout = new EventEmitter();
+  const child = Object.assign(new EventEmitter(), {
+    stdout,
+    stderr: null,
+    exitCode: null as number | null,
+    signalCode: null as NodeJS.Signals | null,
+    kill: (signal?: NodeJS.Signals): boolean => {
+      try {
+        terminal.kill(signal);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    write,
+  });
+  terminal.onData((chunk) => stdout.emit('data', chunk));
+  terminal.onExit(({ exitCode }) => {
+    child.exitCode = exitCode;
+    child.emit('exit', exitCode);
+    child.emit('close', exitCode);
+  });
+  return child;
+}
+
+const URL_THEN_END = /^([^\s\u001b\u0007"'<>]+)[\s\u001b\u0007"'<>]/;
+
+/** The sign-in address a CLI printed for this server, once printed in full, read from the raw output so a terminal link's own copy counts too. */
+export function authorizeUrlIn(output: string, serverOrigin: string): string | undefined {
+  const at = output.indexOf(`${serverOrigin}/authorize?`);
+  return at === -1 ? undefined : URL_THEN_END.exec(output.slice(at))?.[1];
+}
+
+const OUTPUT_KEPT = 4_096;
+const TAIL_LINES = 2;
+const TAIL_CHARS = 240;
+const TERMINAL_CODES = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b[@-_]|[\u0000-\u0008\u000b-\u001f\u007f]/g;
+
+/** The last lines a sign-in printed, for the log: no terminal codes, addresses or home folder. */
+export function signInOutputTail(output: string, home: string): string {
+  const lines = output
+    .replace(TERMINAL_CODES, '')
+    .replace(/\bhttps?:\/\/\S+/g, '<url>')
+    .split(/\r?\n|\r/)
+    .map((line) => line.trim())
+    .filter((line) => line !== '' && line !== '^D');
+  const tail = lines.slice(-TAIL_LINES).join(' / ');
+  return (home === '' ? tail : tail.split(home).join('~')).slice(-TAIL_CHARS);
+}
+
+/** How long a timed-out sign-in has to quit after SIGTERM before it is killed. */
+const KILL_GRACE_MS = 2_000;
+
+/** How long a sign-in that has exited waits for its output to close before it is heard as ended anyway. */
+const CLOSE_GRACE_MS = 1_000;
+
+/** `onEnded` hears a sign-in that ended on its own, never one stopped or replaced; one still running after `timeoutMs` is stopped and heard as timed out. */
+export function signInBook(onEnded: (id: AgentAppId, code: number, cause: AgentAppSignInEndCause) => void, options: { home?: string; timeoutMs?: number; killGraceMs?: number } = {}) {
+  const home = options.home ?? homedir();
+  const timeoutMs = options.timeoutMs ?? SIGN_IN_TIMEOUT_MS;
+  const killGraceMs = options.killGraceMs ?? KILL_GRACE_MS;
+  const live = new Map<AgentAppId, SignInChild>();
+  const stop = (id: AgentAppId): void => {
+    const running = live.get(id);
+    if (running === undefined) return;
+    live.delete(id);
+    running.kill();
+  };
+  const start = (id: AgentAppId, child: SignInChild, command: string, watch?: (output: string) => void): Promise<number> => {
+    stop(id);
+    live.set(id, child);
+    let output = '';
+    const keep = (chunk: Buffer | string): void => {
+      output = (output + String(chunk)).slice(-OUTPUT_KEPT);
+      watch?.(output);
+    };
+    child.stdout?.on('data', keep);
+    child.stderr?.on('data', keep);
+    let isTimedOut = false;
+    let killer: ReturnType<typeof setTimeout> | undefined;
+    const hasExited = (): boolean => child.exitCode !== null || child.signalCode !== null;
+    const timer = setTimeout(() => {
+      if (live.get(id) !== child && hasExited()) return;
+      isTimedOut = true;
+      child.kill();
+      killer = setTimeout(() => {
+        if (!hasExited()) child.kill('SIGKILL');
+      }, killGraceMs);
+    }, timeoutMs);
+    return new Promise<number>((resolve) => {
+      let isEnded = false;
+      let grace: ReturnType<typeof setTimeout> | undefined;
+      const end = (code: number): void => {
+        if (isEnded) return;
+        isEnded = true;
+        clearTimeout(timer);
+        clearTimeout(killer);
+        clearTimeout(grace);
+        const cause: AgentAppSignInEndCause = isTimedOut ? 'timed-out' : 'exited';
+        logger.info('agent app sign-in ended', { app: id, command, code, cause, stdout: signInOutputTail(output, home) });
+        if (live.get(id) === child) {
+          live.delete(id);
+          onEnded(id, code, cause);
+        }
+        resolve(code);
+      };
+      child.once('error', () => end(127));
+      child.once('exit', (code) => {
+        clearTimeout(timer);
+        clearTimeout(killer);
+        grace = setTimeout(() => end(code ?? 1), CLOSE_GRACE_MS);
+      });
+      child.once('close', (code) => end(code ?? 1));
+    });
+  };
+  return { start, stop, has: (id: AgentAppId): boolean => live.has(id) };
+}
+
+const signIns = signInBook((id, code, cause) => broadcastToRenderers(IPC_EMIT.agentAppSignInEnded, code === 0 ? { id, isSignedIn: true } : { id, isSignedIn: false, cause }));
+const stopSignIn = signIns.stop;
+
+/** A scratch home runs only a stand-in Claude CLI, since the real one's storage is not proven to stay out of the Keychain. */
+export function scratchClaude(): string | undefined {
+  const bin = devSwitches.claudeBin;
+  return bin === undefined || bin === '' ? undefined : bin;
+}
+
+let relayOf: () => Pick<AgentRelay, 'serverUrl'> | undefined = () => undefined;
+
+interface LocalServer {
+  url: string;
+  auth: LocalAuth;
+}
+
+let localServer: LocalServer | undefined;
+
+export function offerLocalServer(server: LocalServer): void {
+  localServer = server;
+}
+
+const LOCAL_CLIENTS: Record<LocalAppId, string> = { 'claude-code': CLAUDE_CODE_CLIENT, codex: CODEX_CLIENT };
+
+export function localSignInsOf(auth: Pick<LocalAuth, 'approvals' | 'revoke' | 'expectConnect'> | undefined): LocalSignIns {
+  const clientsOf = (id: LocalAppId): string[] => (auth?.approvals() ?? []).filter((approval) => appOfClient(approval.clientId) === id).map((approval) => approval.clientId);
+  return {
+    isApproved: (id) => clientsOf(id).length > 0,
+    revoke: (id) => {
+      for (const clientId of new Set([...clientsOf(id), LOCAL_CLIENTS[id]])) auth?.revoke(clientId);
+    },
+    expectConnect: (id) => auth?.expectConnect(LOCAL_CLIENTS[id]),
+  };
+}
+
+/** The apps the local server approved, as Settings lists them. */
+export function agentSignIns(auth: Pick<LocalAuth, 'approvals'> | undefined): AgentSignIn[] {
+  return (auth?.approvals() ?? []).map((approval) => {
+    const app = appOfClient(approval.clientId);
+    return { clientId: approval.clientId, name: approval.label, isSelfNamed: approval.isSelfNamed, approvedAt: approval.approvedAt, ...(app === undefined ? {} : { app }) };
+  });
+}
+
+export function noteLocalSignIns(): void {
+  if (flagOn('outside-agent-setup')) broadcastToRenderers(IPC_EMIT.agentSignInsChanged, undefined as void);
+}
+
+/** A sign-in the CLI prints is answered once, through the server that printed it: at the CLI's callback, or typed at its prompt when the callback doesn't answer. */
+export function answerPrinted(id: AgentAppId, server: Pick<LocalServer, 'url'> & { auth: Pick<LocalAuth, 'completeDirect'> }, child: Pick<SignInChild, 'write'>): (output: string) => void {
+  const origin = new URL(server.url).origin;
+  const type = child.write === undefined ? undefined : (answer: string): void => child.write?.(`${answer}\r`);
+  let isAnswered = false;
+  return (output) => {
+    if (isAnswered) return;
+    const url = authorizeUrlIn(output, origin);
+    if (url === undefined) return;
+    isAnswered = true;
+    void server.auth.completeDirect(url, origin, type).then(
+      (result) => logger.info('agent app sign-in answered', { app: id, ok: result.ok, ...(result.reason === undefined ? {} : { reason: result.reason }), ...(result.delivered === undefined ? {} : { delivered: result.delivered }) }),
+      (error: unknown) => logger.warn('agent app sign-in not answered', { app: id, error: error instanceof Error ? error.message : 'unknown' }),
+    );
+  };
+}
+
+async function agentAppHost(): Promise<AgentAppHost> {
+  const env = await userEnv();
+  const places = placesFor(env);
+  const folders = appFolders(places.home);
+  const isScratch = scratchHome() !== undefined;
+  const find = (bin: 'claude' | 'codex' | 'agy'): string | undefined => {
+    if (bin === 'claude' || isScratch) return scratchClaude();
+    const onPath = pathExecutable(bin, env);
+    if (onPath !== undefined || bin !== 'codex') return onPath;
+    return folders.map((folder) => join(folder, CHATGPT_CODEX)).find((path) => existsSync(path));
+  };
+  const run = (bin: 'claude' | 'codex', args: readonly string[]): Promise<{ code: number; out: string }> => {
+    const path = find(bin);
+    if (path === undefined) return Promise.resolve({ code: 127, out: '' });
+    const argv = cliArgs(bin, args, isScratch);
+    if (argv === undefined) return Promise.resolve({ code: 0, out: '' });
+    return new Promise((resolve) => {
+      execFile(path, argv, { cwd: places.home, env: childEnv(env, places), timeout: CLI_TIMEOUT_MS }, (error, stdout) => {
+        const code = error === null ? 0 : typeof error.code === 'number' ? error.code : 1;
+        if (code !== 0) logger.warn('agent app cli failed', { bin, command: args.slice(0, 2).join(' '), code });
+        resolve({ code, out: String(stdout) });
+      });
+    });
+  };
+  return {
+    places,
+    hostedUrl: relayOf()?.serverUrl(),
+    localUrl: localServer?.url,
+    signIns: localSignInsOf(localServer?.auth),
+    hasTerminal: process.platform === 'darwin' && devSwitches.noPty !== '1',
+    find,
+    hasApp: (bundle) => folders.some((folder) => existsSync(join(folder, bundle))),
+    run,
+    startSignIn: (id, bin, args, { answers }) => {
+      stopSignIn(id);
+      const path = find(bin);
+      if (path === undefined) return { exited: Promise.resolve(127) };
+      const cli = cliArgs(bin, args, isScratch);
+      if (cli === undefined) return { exited: Promise.resolve(0) };
+      const server = localServer;
+      const options = { cwd: places.home, env: childEnv(env, places) };
+      let child: SignInChild;
+      try {
+        child = answers ? spawnTerminalSignIn(path, cli, options) : spawnSignIn(path, cli, options);
+      } catch (error) {
+        logger.warn('agent app sign-in did not start', { app: id, error: error instanceof Error ? error.message : 'unknown' });
+        return { exited: Promise.resolve(127) };
+      }
+      const watch = answers && server !== undefined ? answerPrinted(id, server, child) : undefined;
+      return { exited: signIns.start(id, child, args.slice(0, 2).join(' '), watch) };
+    },
+    stopSignIn,
+    isSigningIn: signIns.has,
+    open: (url) => shell.openExternal(url).then(() => true, () => false),
+    wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    records: join(stateRoot(), 'agent-apps'),
+  };
+}
+
+function appForClient(kind: ClientKind): AgentAppId | undefined {
+  switch (kind) {
+    case 'claude-code':
+      return 'claude-code';
+    case 'codex':
+      return 'codex';
+    case 'claude-desktop':
+    case 'claude-desktop-folder':
+      return 'claude-desktop';
+    case 'gemini':
+      return 'antigravity';
+    case 'other':
+      return undefined;
+  }
+}
+
+const called = new Set<AgentAppId | null>();
+let isConnectorHeard = false;
+
+export function reportAgentAppActivity(kind: ClientKind, what: 'connected' | 'called', via: 'cloud' | 'local'): void {
+  if (!flagOn('outside-agent-setup')) return;
+  const id = appForClient(kind) ?? null;
+  if (what === 'called') {
+    if (id === 'claude-desktop' && via === 'cloud' && !isConnectorHeard) {
+      isConnectorHeard = true;
+      noteClaudeConnectorHeard({ records: join(stateRoot(), 'agent-apps') }, relayOf()?.serverUrl());
+    }
+    if (called.has(id)) return;
+    called.add(id);
+    logger.info('agent app first call', { app: id ?? 'other', via });
+  }
+  broadcastToRenderers(IPC_EMIT.agentAppActivity, { id, what });
+}
+
+export function registerAgentAppHandlers(relay: () => Pick<AgentRelay, 'serverUrl'> | undefined): void {
+  whenFlagOn('outside-agent-setup', () => {
+    relayOf = relay;
+    app.on('will-quit', () => {
+      for (const id of AGENT_APP_IDS) stopSignIn(id);
+    });
+    handle(IPC_INVOKE.agentAppsList, async () => {
+      const host = await agentAppHost();
+      return {
+        rows: AGENT_APP_IDS.map((id) => agentAppRow(host, id)),
+        connectionFile: join(stateRoot(), 'mcp.json'),
+        ...(host.hostedUrl === undefined ? {} : { hostedUrl: host.hostedUrl }),
+        ...(host.localUrl === undefined ? {} : { localUrl: host.localUrl }),
+      };
+    });
+    handle(IPC_INVOKE.agentSignInsList, () => agentSignIns(localServer?.auth));
+    handle(IPC_INVOKE.agentSignInsRevoke, (_event, clientId) => {
+      if (typeof clientId !== 'string') throw new Error('unknown sign-in');
+      const isRevoked = localServer?.auth.revoke(clientId) ?? false;
+      logger.info('agent app access removed', { app: appOfClient(clientId) ?? 'other', ok: isRevoked });
+      return isRevoked;
+    });
+    handle(IPC_INVOKE.agentAppsConnect, async (_event, request) => {
+      if (!isAgentAppId(request.id)) throw new Error('unknown agent app');
+      const result = await connectAgentApp(await agentAppHost(), { id: request.id, ...(request.replace === true ? { replace: true } : {}) });
+      logger.info('agent app connect', { app: request.id, ok: result.ok, ...(result.ok ? {} : { failure: result.failure }) });
+      return result;
+    });
+    handle(IPC_INVOKE.agentAppsSignIn, async (_event, id) => {
+      if (!isAgentAppId(id)) throw new Error('unknown agent app');
+      const result = await signInAgentApp(await agentAppHost(), id);
+      logger.info('agent app sign-in', { app: id, ok: result.ok, ...(result.ok ? {} : { failure: result.failure }) });
+      return result;
+    });
+    handle(IPC_INVOKE.agentAppsCheck, async (_event, id) => {
+      if (!isAgentAppId(id)) throw new Error('unknown agent app');
+      return checkAgentApp(await agentAppHost(), id);
+    });
+    handle(IPC_INVOKE.agentAppsRemove, async (_event, request) => {
+      const { id } = request;
+      if (!isAgentAppId(id)) throw new Error('unknown agent app');
+      if (id !== 'claude-desktop') isConnectorHeard = false;
+      const result = await removeAgentApp(await agentAppHost(), id, { wasRevoked: request.wasRevoked === true });
+      logger.info('agent app remove', { app: id, ok: result.ok, ...(result.ok ? {} : { failure: result.failure }) });
+      return result;
+    });
+  });
+}

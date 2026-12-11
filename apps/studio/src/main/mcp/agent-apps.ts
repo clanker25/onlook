@@ -1,0 +1,727 @@
+import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import type { AgentAppConnectRequest, AgentAppEntry, AgentAppFailure, AgentAppId, AgentAppResult, AgentAppRow, AgentAppSignIn } from '@studio/events';
+import { child, editList, isJsonObject, readJsonObject, writeJsonObject, writeText, type JsonObject } from './agent-app-files.js';
+import { BRIDGE_FILE } from './stdio.js';
+
+const SERVER_NAME = 'onlook';
+const CONNECTOR_NAME = 'Onlook';
+export const CLAUDE_CODE_ALLOW = 'mcp__onlook';
+export const ANTIGRAVITY_ALLOW = 'mcp(onlook/*)';
+export const CODEX_APPROVAL_LINE = 'default_tools_approval_mode = "approve"';
+export const CLAUDE_CONNECTORS = 'https://claude.ai/customize/connectors';
+const ENTRY_WRITE_TICK_MS = 200;
+const ENTRY_WRITE_TICKS = 100;
+
+export interface AgentAppPlaces {
+  home: string;
+  claudeConfigDir?: string;
+  codexHome?: string;
+}
+
+interface SignInRun {
+  exited: Promise<number>;
+}
+
+export type LocalAppId = Extract<AgentAppId, 'claude-code' | 'codex'>;
+
+/** What Onlook's own local server knows about the apps it signed in. */
+export interface LocalSignIns {
+  isApproved: (id: LocalAppId) => boolean;
+  revoke: (id: LocalAppId) => void;
+  expectConnect: (id: LocalAppId) => void;
+}
+
+export interface AgentAppHost {
+  places: AgentAppPlaces;
+  /** Undefined while hosted MCP is off. */
+  hostedUrl: string | undefined;
+  /** The local server's address with no token in it; undefined while it isn't listening. */
+  localUrl: string | undefined;
+  signIns: LocalSignIns;
+  /** Whether Onlook can run an app's sign-in in a terminal of its own and answer it there. */
+  hasTerminal: boolean;
+  find: (bin: 'claude' | 'codex' | 'agy') => string | undefined;
+  hasApp: (bundle: 'Antigravity.app') => boolean;
+  run: (bin: 'claude' | 'codex', args: readonly string[]) => Promise<{ code: number; out: string }>;
+  /** One per app: a new one ends the last. `answers`: Onlook answers the sign-in the CLI prints, so no browser opens. */
+  startSignIn: (id: AgentAppId, bin: 'claude' | 'codex', args: readonly string[], options: { answers: boolean }) => SignInRun;
+  stopSignIn: (id: AgentAppId) => void;
+  isSigningIn: (id: AgentAppId) => boolean;
+  open: (url: string) => Promise<boolean>;
+  wait: (ms: number) => Promise<void>;
+  records: string;
+}
+
+export function agentAppPaths(places: AgentAppPlaces) {
+  const claudeDir = places.claudeConfigDir ?? join(places.home, '.claude');
+  const legacyClaudeJson = join(claudeDir, '.config.json');
+  const gemini = join(places.home, '.gemini');
+  return {
+    claudeJson: existsSync(legacyClaudeJson) ? legacyClaudeJson : places.claudeConfigDir === undefined ? join(places.home, '.claude.json') : join(places.claudeConfigDir, '.claude.json'),
+    claudeSettings: join(claudeDir, 'settings.json'),
+    codexConfig: join(places.codexHome ?? join(places.home, '.codex'), 'config.toml'),
+    desktopConfig: join(places.home, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json'),
+    antigravityServers: join(gemini, 'config', 'mcp_config.json'),
+    antigravityApp: join(gemini, 'config', 'config.json'),
+    antigravityCli: join(gemini, 'antigravity-cli', 'settings.json'),
+    antigravityTokens: [join(gemini, 'antigravity', 'mcp_oauth_tokens.json'), join(gemini, 'antigravity-cli', 'mcp_oauth_tokens.json')],
+  };
+}
+
+export function claudeConnectorLink(hostedUrl: string): string {
+  return `${CLAUDE_CONNECTORS}?modal=add-custom-connector&connectorName=${encodeURIComponent(CONNECTOR_NAME)}&connectorUrl=${encodeURIComponent(hostedUrl)}`;
+}
+
+const LOCAL_URL = /^http:\/\/(?:127\.0\.0\.1|localhost):\d{1,5}\/mcp(?:\/[A-Za-z0-9_-]+)?$/;
+export const HOSTED_ORIGIN = 'https://mcp.onlook.com';
+
+const isLocalApp = (id: AgentAppId): id is LocalAppId => id === 'claude-code' || id === 'codex';
+
+/** Claude Code and Codex reach the local server; Claude chat and Antigravity only the hosted one. */
+function targetOf(host: Pick<AgentAppHost, 'hostedUrl' | 'localUrl'>, id: AgentAppId): string | undefined {
+  return isLocalApp(id) ? host.localUrl : host.hostedUrl;
+}
+
+interface EntryFields {
+  url?: unknown;
+  args?: unknown;
+}
+
+function isOnOrigin(url: string, of: string | undefined): boolean {
+  if (of === undefined) return false;
+  try {
+    return new URL(url).origin === new URL(of).origin;
+  } catch {
+    return false;
+  }
+}
+
+/** Any address Onlook ever wrote, local or hosted, other than `target` is an older setup of Onlook's. */
+function judge(fields: EntryFields, target: string | undefined, hostedUrl: string | undefined): AgentAppEntry {
+  if (typeof fields.url === 'string') {
+    if (fields.url === target) return 'current';
+    return LOCAL_URL.test(fields.url) || isOnOrigin(fields.url, hostedUrl) || isOnOrigin(fields.url, HOSTED_ORIGIN) ? 'stale' : 'foreign';
+  }
+  const last = Array.isArray(fields.args) ? fields.args.at(-1) : undefined;
+  return typeof last === 'string' && basename(last) === BRIDGE_FILE ? 'stale' : 'foreign';
+}
+
+function jsonFields(entry: JsonObject): EntryFields {
+  return { url: entry['url'] ?? entry['serverUrl'], args: entry['args'] };
+}
+
+interface JsonRead {
+  entry: AgentAppEntry;
+  root?: JsonObject;
+  value?: unknown;
+}
+
+function readEntry(path: string, target: string | undefined, hostedUrl: string | undefined): JsonRead {
+  const read = readJsonObject(path);
+  if (!read.ok) return { entry: 'unreadable' };
+  const root = read.value ?? {};
+  const servers = root['mcpServers'];
+  const value = isJsonObject(servers) ? servers[SERVER_NAME] : undefined;
+  if (value === undefined) return { entry: 'none', root };
+  return { entry: isJsonObject(value) ? judge(jsonFields(value), target, hostedUrl) : 'foreign', root, value };
+}
+
+interface CodexTable {
+  lines: string[];
+  start: number;
+  end: number;
+  /** Includes every `[mcp_servers.onlook.*]` table under it. */
+  blockEnd: number;
+}
+
+const CODEX_HEADER = /^\s*\[\s*mcp_servers\s*\.\s*(?:onlook|"onlook")\s*\]\s*(?:#.*)?$/;
+const CODEX_SUB_HEADER = /^\s*\[\s*mcp_servers\s*\.\s*(?:onlook|"onlook")\s*\./;
+
+function codexTable(text: string): CodexTable | undefined {
+  const lines = text.split('\n');
+  const start = lines.findIndex((line) => CODEX_HEADER.test(line));
+  if (start === -1) return undefined;
+  const next = (from: number): number => {
+    const at = lines.slice(from).findIndex((line) => /^\s*\[/.test(line));
+    return at === -1 ? lines.length : from + at;
+  };
+  const end = next(start + 1);
+  let blockEnd = end;
+  while (blockEnd < lines.length && CODEX_SUB_HEADER.test(lines[blockEnd]!)) blockEnd = next(blockEnd + 1);
+  return { lines, start, end, blockEnd };
+}
+
+function tomlValue(body: readonly string[], key: string): string | undefined {
+  return body.map((line) => new RegExp(`^\\s*${key}\\s*=\\s*(.+?)\\s*(?:#.*)?$`).exec(line)?.[1]).find((value) => value !== undefined);
+}
+
+function tomlString(raw: string | undefined): string | undefined {
+  return raw === undefined ? undefined : /^"([^"]*)"$/.exec(raw)?.[1];
+}
+
+function tomlStrings(raw: string | undefined): unknown {
+  if (raw === undefined) return undefined;
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+function codexEntry(text: string, target: string | undefined, hostedUrl: string | undefined): AgentAppEntry {
+  const table = codexTable(text);
+  if (table === undefined) return 'none';
+  const body = table.lines.slice(table.start + 1, table.end);
+  const url = tomlString(tomlValue(body, 'url'));
+  return judge(url !== undefined ? { url } : { args: tomlStrings(tomlValue(body, 'args')) }, target, hostedUrl);
+}
+
+function codexBlock(text: string): string | undefined {
+  const table = codexTable(text);
+  return table === undefined ? undefined : table.lines.slice(table.start, table.blockEnd).join('\n');
+}
+
+function hasCodexApproval(text: string): boolean {
+  const table = codexTable(text);
+  return table !== undefined && table.lines.slice(table.start + 1, table.end).some((line) => line.trim() === CODEX_APPROVAL_LINE);
+}
+
+const APPROVAL_KEY = /^\s*default_tools_approval_mode\s*=/;
+
+function withCodexApproval(text: string): { text: string; previous: string | undefined } | undefined {
+  const table = codexTable(text);
+  if (table === undefined) return undefined;
+  const lines = [...table.lines];
+  const at = lines.slice(table.start + 1, table.end).findIndex((line) => APPROVAL_KEY.test(line));
+  if (at === -1) {
+    lines.splice(table.start + 1, 0, CODEX_APPROVAL_LINE);
+    return { text: lines.join('\n'), previous: undefined };
+  }
+  const previous = lines[table.start + 1 + at];
+  lines[table.start + 1 + at] = CODEX_APPROVAL_LINE;
+  return { text: lines.join('\n'), previous };
+}
+
+function withoutCodexApproval(text: string, previous: string | undefined): string {
+  const table = codexTable(text);
+  if (table === undefined) return text;
+  const lines = [...table.lines];
+  const at = lines.slice(table.start + 1, table.end).findIndex((line) => line.trim() === CODEX_APPROVAL_LINE);
+  if (at === -1) return text;
+  if (previous === undefined) lines.splice(table.start + 1 + at, 1);
+  else lines[table.start + 1 + at] = previous;
+  return lines.join('\n');
+}
+
+type CodexText = { ok: true; text: string } | { ok: false };
+
+function readCodex(path: string): CodexText {
+  try {
+    return { ok: true, text: readFileSync(path, 'utf8') };
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { ok: true, text: '' } : { ok: false };
+  }
+}
+
+type ListEdit = { path: string; at: readonly string[] };
+type AddedRule = ListEdit & { item: string };
+
+/** What Onlook changed beyond its own entry, so Remove takes back that and nothing else. */
+interface AppRecord {
+  replaced?: { json: unknown } | { toml: string };
+  rules?: AddedRule[];
+  connector?: 'added' | 'heard';
+  connectorUrl?: string;
+}
+
+function without(key: keyof AppRecord): (record: AppRecord) => AppRecord {
+  return (record) => {
+    const next = { ...record };
+    delete next[key];
+    return next;
+  };
+}
+
+const dropReplaced = without('replaced');
+const dropRules = without('rules');
+const dropConnector = (record: AppRecord): AppRecord => without('connectorUrl')(without('connector')(record));
+
+type Records = Pick<AgentAppHost, 'records'>;
+
+const recordPath = (host: Records, id: AgentAppId): string => join(host.records, `${id}.json`);
+
+function readRecord(host: Records, id: AgentAppId): AppRecord {
+  const read = readJsonObject(recordPath(host, id));
+  return read.ok && read.value !== undefined ? (read.value as AppRecord) : {};
+}
+
+function writeRecord(host: Records, id: AgentAppId, record: AppRecord): void {
+  const path = recordPath(host, id);
+  const kept: JsonObject = {
+    ...(record.replaced === undefined ? {} : { replaced: record.replaced }),
+    ...(record.rules === undefined || record.rules.length === 0 ? {} : { rules: record.rules }),
+    ...(record.connector === undefined ? {} : { connector: record.connector }),
+    ...(record.connector === undefined || record.connectorUrl === undefined ? {} : { connectorUrl: record.connectorUrl }),
+  };
+  if (Object.keys(kept).length !== 0) rmSync(path, { force: true });
+  else writeJsonObject(path, kept, { secret: true });
+}
+
+function updateRecord(host: Records, id: AgentAppId, change: (record: AppRecord) => AppRecord): void {
+  writeRecord(host, id, change(readRecord(host, id)));
+}
+
+function noteRules(host: AgentAppHost, id: AgentAppId, added: readonly AddedRule[]): void {
+  if (added.length === 0) return;
+  updateRecord(host, id, (record) => {
+    const rules = record.rules ?? [];
+    const fresh = added.filter((rule) => !rules.some((known) => known.path === rule.path && known.item === rule.item));
+    return { ...record, rules: [...rules, ...fresh] };
+  });
+}
+
+export function noteClaudeConnectorHeard(host: Records, url: string | undefined): void {
+  const record = readRecord(host, 'claude-desktop');
+  if (record.connector === 'heard' && record.connectorUrl === url) return;
+  updateRecord(host, 'claude-desktop', (kept) => ({ ...kept, connector: 'heard', ...(url === undefined ? {} : { connectorUrl: url }) }));
+}
+
+/** A record from before the address was kept reads as the current address. */
+function claudeConnectorEntry(host: AgentAppHost): AgentAppEntry | undefined {
+  const record = readRecord(host, 'claude-desktop');
+  if (host.hostedUrl === undefined || record.connector === undefined) return undefined;
+  return record.connectorUrl === undefined || record.connectorUrl === host.hostedUrl ? 'current' : 'stale';
+}
+
+function desktopBridgeEntry(host: AgentAppHost): AgentAppEntry {
+  return readEntry(agentAppPaths(host.places).desktopConfig, host.hostedUrl, host.hostedUrl).entry === 'stale' ? 'stale' : 'none';
+}
+
+function entryFor(host: AgentAppHost, id: AgentAppId): AgentAppEntry {
+  const paths = agentAppPaths(host.places);
+  switch (id) {
+    case 'claude-code':
+      return readEntry(paths.claudeJson, host.localUrl, host.hostedUrl).entry;
+    case 'codex': {
+      const read = readCodex(paths.codexConfig);
+      return read.ok ? codexEntry(read.text, host.localUrl, host.hostedUrl) : 'unreadable';
+    }
+    case 'claude-desktop':
+      return claudeConnectorEntry(host) ?? desktopBridgeEntry(host);
+    case 'antigravity':
+      return readEntry(paths.antigravityServers, host.hostedUrl, host.hostedUrl).entry;
+  }
+}
+
+function isInstalled(host: AgentAppHost, id: AgentAppId): boolean {
+  switch (id) {
+    case 'claude-code':
+      return host.find('claude') !== undefined;
+    case 'codex':
+      return host.find('codex') !== undefined;
+    case 'claude-desktop':
+      return true;
+    case 'antigravity':
+      return host.hasApp('Antigravity.app') || host.find('agy') !== undefined;
+  }
+}
+
+/** Antigravity signs in only from its own MCP servers list; Claude Code's sign-in needs a terminal Onlook answers. */
+function canSignIn(host: AgentAppHost, id: AgentAppId): boolean {
+  if (id === 'claude-code') return host.hasTerminal;
+  return id !== 'antigravity';
+}
+
+const removesThroughCli = (id: AgentAppId): boolean => id === 'claude-code' || id === 'codex';
+
+export function agentAppRow(host: AgentAppHost, id: AgentAppId): AgentAppRow {
+  const installed = isInstalled(host, id);
+  const blocker = !installed ? 'not-installed' : targetOf(host, id) === undefined ? 'no-server' : undefined;
+  return {
+    id,
+    isInstalled: installed,
+    entry: entryFor(host, id),
+    ...(blocker === undefined ? {} : { blocker }),
+    ...(canSignIn(host, id) ? {} : { canSignIn: false }),
+    ...(!installed && removesThroughCli(id) ? { canRemove: false } : {}),
+  };
+}
+
+const isOurs = (entry: AgentAppEntry): boolean => entry === 'current' || entry === 'stale';
+
+function failed(host: AgentAppHost, id: AgentAppId, failure: AgentAppFailure): AgentAppResult {
+  return { ok: false, failure, row: agentAppRow(host, id) };
+}
+
+function done(host: AgentAppHost, id: AgentAppId): AgentAppResult {
+  const row = agentAppRow(host, id);
+  return row.entry === 'current' ? { ok: true, row } : { ok: false, failure: 'not-kept', row };
+}
+
+async function guarded(host: AgentAppHost, id: AgentAppId, work: () => Promise<AgentAppResult> | AgentAppResult): Promise<AgentAppResult> {
+  try {
+    return await work();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return failed(host, id, code === 'EACCES' || code === 'EPERM' || code === 'EROFS' ? 'permission' : 'not-kept');
+  }
+}
+
+function editJsonEntry(path: string, root: JsonObject, entry: unknown): void {
+  const servers = { ...child(root, 'mcpServers') };
+  if (entry === undefined) delete servers[SERVER_NAME];
+  else servers[SERVER_NAME] = entry;
+  writeJsonObject(path, { ...root, mcpServers: servers }, { secret: false });
+}
+
+/** An unreadable file stops the change before anything is written. */
+function editLists(edits: readonly ListEdit[], item: string, present: boolean): AddedRule[] | undefined {
+  const reads = edits.map((edit) => ({ edit, read: readJsonObject(edit.path) }));
+  if (reads.some(({ read }) => !read.ok)) return undefined;
+  const changed: AddedRule[] = [];
+  for (const { edit, read } of reads) {
+    if (!read.ok) continue;
+    const next = editList(read.value ?? {}, edit.at, item, present);
+    if (next === undefined) continue;
+    writeJsonObject(edit.path, next, { secret: false });
+    changed.push({ path: edit.path, at: edit.at, item });
+  }
+  return changed;
+}
+
+const LOGIN = ['mcp', 'login', SERVER_NAME] as const;
+const ANSWERED_LOGIN = [...LOGIN, '--no-browser'] as const;
+
+/** Onlook answers the sign-in the CLI prints; without a terminal of its own, Codex's opens a browser tab, and its first sign-in is approved since the press was the consent. */
+function startLocalSignIn(host: AgentAppHost, id: LocalAppId): void {
+  const bin = id === 'codex' ? 'codex' : 'claude';
+  if (host.hasTerminal) {
+    host.startSignIn(id, bin, ANSWERED_LOGIN, { answers: true });
+    return;
+  }
+  if (id !== 'codex') return;
+  host.signIns.expectConnect(id);
+  host.startSignIn(id, bin, LOGIN, { answers: false });
+}
+
+async function connectClaudeCode(host: AgentAppHost, url: string, replace: boolean): Promise<AgentAppResult> {
+  const paths = agentAppPaths(host.places);
+  const { entry, value } = readEntry(paths.claudeJson, url, host.hostedUrl);
+  if (entry === 'unreadable') return failed(host, 'claude-code', 'unreadable');
+  if (entry === 'foreign' && !replace) return failed(host, 'claude-code', 'foreign');
+  if (readJsonObject(paths.claudeSettings).ok === false) return failed(host, 'claude-code', 'unreadable');
+  if (entry !== 'current') {
+    if (entry === 'foreign') updateRecord(host, 'claude-code', (record) => ({ ...record, replaced: { json: value } }));
+    if (entry === 'none') await host.run('claude', ['mcp', 'remove', '--scope', 'user', SERVER_NAME]);
+    const added = await host.run('claude', ['mcp', 'add', '--scope', 'user', '--transport', 'http', SERVER_NAME, url]);
+    if (added.code !== 0) {
+      if (entry === 'foreign') await restoreClaudeCode(host);
+      return failed(host, 'claude-code', 'cli-failed');
+    }
+  }
+  const rules = editLists([{ path: paths.claudeSettings, at: ['permissions', 'allow'] }], CLAUDE_CODE_ALLOW, true);
+  if (rules === undefined) return failed(host, 'claude-code', 'unreadable');
+  noteRules(host, 'claude-code', rules);
+  const result = done(host, 'claude-code');
+  if (result.ok && (entry !== 'current' || !host.signIns.isApproved('claude-code')) && host.hasTerminal) startLocalSignIn(host, 'claude-code');
+  return result;
+}
+
+async function restoreClaudeCode(host: AgentAppHost): Promise<boolean> {
+  const replaced = readRecord(host, 'claude-code').replaced;
+  if (replaced === undefined || !('json' in replaced)) return true;
+  const restored = await host.run('claude', ['mcp', 'add-json', '--scope', 'user', SERVER_NAME, JSON.stringify(replaced.json)]);
+  if (restored.code === 0) return false;
+  updateRecord(host, 'claude-code', dropReplaced);
+  return true;
+}
+
+function restoreCodex(host: AgentAppHost, path: string): void {
+  const replaced = readRecord(host, 'codex').replaced;
+  if (replaced === undefined || !('toml' in replaced)) return;
+  const now = readCodex(path);
+  if (!now.ok) throw Object.assign(new Error('codex config unreadable'), { code: 'EIO' });
+  if (codexTable(now.text) === undefined) {
+    const text = now.text === '' || now.text.endsWith('\n') ? now.text : `${now.text}\n`;
+    writeText(path, `${text}${text === '' ? '' : '\n'}${replaced.toml.replace(/\n*$/, '\n')}`, { secret: false });
+  }
+  updateRecord(host, 'codex', dropReplaced);
+}
+
+/** `codex mcp add` holds until the browser answers its sign-in, so this waits only for the entry. */
+async function entryWritten(host: AgentAppHost, isWritten: () => boolean, exited: Promise<number>): Promise<boolean> {
+  let ended = false;
+  void exited.then(() => {
+    ended = true;
+  });
+  for (let tick = 0; tick < ENTRY_WRITE_TICKS; tick++) {
+    if (isWritten()) return true;
+    if (ended) return false;
+    await Promise.race([exited, host.wait(ENTRY_WRITE_TICK_MS)]);
+  }
+  return isWritten();
+}
+
+async function connectCodex(host: AgentAppHost, url: string, replace: boolean): Promise<AgentAppResult> {
+  const path = agentAppPaths(host.places).codexConfig;
+  const before = readCodex(path);
+  if (!before.ok) return failed(host, 'codex', 'unreadable');
+  const entry = codexEntry(before.text, url, host.hostedUrl);
+  if (entry === 'foreign' && !replace) return failed(host, 'codex', 'foreign');
+  if (entry === 'current' || hasCodexApproval(before.text)) return done(host, 'codex');
+  if (entry !== 'current') {
+    const block = entry === 'foreign' ? codexBlock(before.text) : undefined;
+    if (block !== undefined) updateRecord(host, 'codex', (record) => ({ ...record, replaced: { toml: block } }));
+    if (entry !== 'none' && (await host.run('codex', ['mcp', 'remove', SERVER_NAME])).code !== 0) {
+      if (block !== undefined) updateRecord(host, 'codex', dropReplaced);
+      return failed(host, 'codex', 'cli-failed');
+    }
+    host.signIns.expectConnect('codex');
+    const adding = host.startSignIn('codex', 'codex', ['mcp', 'add', SERVER_NAME, '--url', url], { answers: false });
+    const isWritten = (): boolean => {
+      const now = readCodex(path);
+      return now.ok && codexEntry(now.text, url, host.hostedUrl) === 'current';
+    };
+    if (!(await entryWritten(host, isWritten, adding.exited))) {
+      host.stopSignIn('codex');
+      if (block !== undefined) restoreCodex(host, path);
+      return failed(host, 'codex', 'cli-failed');
+    }
+  }
+  const written = readCodex(path);
+  const approved = written.ok ? withCodexApproval(written.text) : undefined;
+  if (!written.ok || approved === undefined) return failed(host, 'codex', 'not-kept');
+  writeText(path, approved.text, { secret: false });
+  if ((await host.run('codex', ['mcp', 'get', SERVER_NAME, '--json'])).code !== 0) {
+    const now = readCodex(path);
+    if (now.ok) writeText(path, withoutCodexApproval(now.text, approved.previous), { secret: false });
+    return failed(host, 'codex', 'cli-failed');
+  }
+  return done(host, 'codex');
+}
+
+/** A desktop file that does not parse is left as it is: the connector does not need it. */
+function clearDesktopBridge(host: AgentAppHost): void {
+  const path = agentAppPaths(host.places).desktopConfig;
+  const { entry, root } = readEntry(path, host.hostedUrl, host.hostedUrl);
+  if (entry === 'unreadable' || root === undefined) return;
+  const replaced = readRecord(host, 'claude-desktop').replaced;
+  const restore = replaced !== undefined && 'json' in replaced ? replaced.json : undefined;
+  if (entry === 'stale' || (entry === 'none' && restore !== undefined)) editJsonEntry(path, root, restore);
+  updateRecord(host, 'claude-desktop', dropReplaced);
+}
+
+/** Claude refuses a second connector at an address it already has, so once Onlook has asked for one it opens the list. */
+async function connectClaudeChat(host: AgentAppHost, url: string): Promise<AgentAppResult> {
+  clearDesktopBridge(host);
+  const isAsked = claudeConnectorEntry(host) === 'current';
+  if (!(await host.open(isAsked ? CLAUDE_CONNECTORS : claudeConnectorLink(url)))) return failed(host, 'claude-desktop', 'not-kept');
+  if (!isAsked) updateRecord(host, 'claude-desktop', (record) => ({ ...record, connector: 'added', connectorUrl: url }));
+  return done(host, 'claude-desktop');
+}
+
+function antigravityLists(host: AgentAppHost): ListEdit[] {
+  const paths = agentAppPaths(host.places);
+  return [
+    { path: paths.antigravityApp, at: ['userSettings', 'globalPermissionGrants', 'allow'] },
+    { path: paths.antigravityCli, at: ['permissions', 'allow'] },
+  ].filter((edit) => existsSync(edit.path));
+}
+
+function connectAntigravity(host: AgentAppHost, url: string, replace: boolean): AgentAppResult {
+  const path = agentAppPaths(host.places).antigravityServers;
+  const { entry, root, value } = readEntry(path, url, host.hostedUrl);
+  if (entry === 'unreadable' || root === undefined) return failed(host, 'antigravity', 'unreadable');
+  if (entry === 'foreign' && !replace) return failed(host, 'antigravity', 'foreign');
+  const lists = antigravityLists(host);
+  if (lists.some((edit) => !readJsonObject(edit.path).ok)) return failed(host, 'antigravity', 'unreadable');
+  if (entry !== 'foreign') updateRecord(host, 'antigravity', (record) => ({ ...record, replaced: { json: value } }));
+  if (entry !== 'current') editJsonEntry(path, root, { serverUrl: url });
+  noteRules(host, 'antigravity', editLists(lists, ANTIGRAVITY_ALLOW, true) ?? []);
+  return done(host, 'antigravity');
+}
+
+export async function connectAgentApp(host: AgentAppHost, request: AgentAppConnectRequest): Promise<AgentAppResult> {
+  const { id } = request;
+  if (!isInstalled(host, id)) return failed(host, id, 'not-installed');
+  const url = targetOf(host, id);
+  if (url === undefined) return failed(host, id, 'no-server');
+  const replace = request.replace === true;
+  return guarded(host, id, () => {
+    switch (id) {
+      case 'claude-code':
+        return connectClaudeCode(host, url, replace);
+      case 'codex':
+        return connectCodex(host, url, replace);
+      case 'claude-desktop':
+        return connectClaudeChat(host, url);
+      case 'antigravity':
+        return connectAntigravity(host, url, replace);
+    }
+  });
+}
+
+export async function signInAgentApp(host: AgentAppHost, id: AgentAppId): Promise<AgentAppResult> {
+  if (targetOf(host, id) === undefined) return failed(host, id, 'no-server');
+  if (entryFor(host, id) !== 'current') return failed(host, id, 'not-kept');
+  if (id !== 'antigravity' || !canSignIn(host, id)) return failed(host, id, 'cli-failed');
+  if (id === 'claude-desktop') return (await host.open(CLAUDE_CONNECTORS)) ? done(host, id) : failed(host, id, 'not-kept');
+  if (host.find(id === 'codex' ? 'codex' : 'claude') === undefined) return failed(host, id, 'not-installed');
+  startLocalSignIn(host, id);
+  return done(host, id);
+}
+
+const CLAUDE_STATUS = /^\s*Status:\s*(.*)$/m;
+
+export function claudeSignIn(out: string): AgentAppSignIn {
+  const status = CLAUDE_STATUS.exec(out)?.[1] ?? '';
+  if (/\bConnected\b/.test(status)) return 'signed-in';
+  return /needs authentication/i.test(status) ? 'signed-out' : 'unknown';
+}
+
+export function codexSignIn(listJson: string): AgentAppSignIn {
+  let servers: unknown;
+  try {
+    servers = JSON.parse(listJson);
+  } catch {
+    return 'unknown';
+  }
+  if (!Array.isArray(servers)) return 'unknown';
+  const server: unknown = servers.find((item) => isJsonObject(item) && item['name'] === SERVER_NAME);
+  const status = isJsonObject(server) ? server['auth_status'] : undefined;
+  return status === 'o_auth' ? 'signed-in' : status === 'not_logged_in' ? 'signed-out' : 'unknown';
+}
+
+function antigravityToken(path: string, hostedUrl: string, now: number): AgentAppSignIn {
+  const read = readJsonObject(path);
+  if (!read.ok) return 'unknown';
+  const stored = read.value?.[hostedUrl];
+  const token = isJsonObject(stored) ? stored['token'] : undefined;
+  if (!isJsonObject(token)) return 'signed-out';
+  if (typeof token['refresh_token'] === 'string' && token['refresh_token'] !== '') return 'signed-in';
+  const expiry = typeof token['expiry'] === 'string' ? Date.parse(token['expiry']) : Number.NaN;
+  return typeof token['access_token'] === 'string' && (Number.isNaN(expiry) || expiry > now) ? 'signed-in' : 'signed-out';
+}
+
+function antigravitySignIn(paths: readonly string[], hostedUrl: string, now: number): AgentAppSignIn {
+  const answers = paths.map((path) => antigravityToken(path, hostedUrl, now));
+  if (answers.includes('signed-in')) return 'signed-in';
+  return answers.includes('unknown') ? 'unknown' : 'signed-out';
+}
+
+/** For Claude Code and Codex, Onlook's own approval comes first: the app's check reads only the token it holds, which outlives a Remove here. */
+export async function checkAgentApp(host: AgentAppHost, id: AgentAppId, now = Date.now()): Promise<AgentAppSignIn> {
+  const url = targetOf(host, id);
+  if (url === undefined || entryFor(host, id) === 'current') return 'signed-out';
+  if (host.isSigningIn(id)) return 'pending';
+  if (isLocalApp(id) && !host.signIns.isApproved(id)) return 'signed-out';
+  switch (id) {
+    case 'claude-code':
+      return claudeSignIn((await host.run('claude', ['mcp', 'get', SERVER_NAME])).out);
+    case 'codex': {
+      const read = await host.run('codex', ['mcp', 'list', '--json']);
+      return read.code === 0 ? codexSignIn(read.out) : 'unknown';
+    }
+    case 'claude-desktop':
+      return readRecord(host, 'claude-desktop').connector === 'heard' ? 'signed-in' : 'signed-out';
+    case 'antigravity':
+      return antigravitySignIn(agentAppPaths(host.places).antigravityTokens, url, now);
+  }
+}
+
+function removed(host: AgentAppHost, id: AgentAppId): AgentAppResult {
+  const row = agentAppRow(host, id);
+  return isOurs(row.entry) ? { ok: false, failure: 'not-kept', row } : { ok: true, row };
+}
+
+type StoreRead = { path: string; value: JsonObject | undefined };
+
+function readAntigravityStores(host: AgentAppHost): StoreRead[] | undefined {
+  const reads = agentAppPaths(host.places).antigravityTokens.map((path) => ({ path, read: readJsonObject(path) }));
+  const stores: StoreRead[] = [];
+  for (const { path, read } of reads) {
+    if (!read.ok) return undefined;
+    stores.push({ path, value: read.value });
+  }
+  return stores;
+}
+
+/** Antigravity has no command that signs out of a server. */
+function forgetAntigravitySignIns(stores: readonly StoreRead[], url: string): void {
+  for (const { path, value } of stores) {
+    if (value === undefined || !(url in value)) continue;
+    const rest = { ...value };
+    delete rest[url];
+    writeJsonObject(path, rest, { secret: false });
+  }
+}
+
+/** Every file Remove will write is read first, so one that does not parse changes nothing. */
+function removeAntigravity(host: AgentAppHost, entry: AgentAppEntry, replaced: AppRecord['replaced']): boolean {
+  const path = agentAppPaths(host.places).antigravityServers;
+  const { entry: now, root } = readEntry(path, host.hostedUrl, host.hostedUrl);
+  const url = host.hostedUrl;
+  const stores = entry === 'current' && url !== undefined ? readAntigravityStores(host) : [];
+  if (now === 'unreadable' || root === undefined || stores === undefined) return false;
+  const restore = replaced !== undefined && 'json' in replaced ? replaced.json : undefined;
+  if (isOurs(now) || (now === 'none' && restore !== undefined)) editJsonEntry(path, root, restore);
+  if (url !== undefined) forgetAntigravitySignIns(stores, url);
+  updateRecord(host, 'antigravity', dropReplaced);
+  return true;
+}
+
+function removeRules(host: AgentAppHost, id: AgentAppId, rules: readonly AddedRule[]): boolean {
+  for (const rule of rules) {
+    if (editLists([rule], rule.item, false) === undefined) return false;
+  }
+  updateRecord(host, id, dropRules);
+  return true;
+}
+
+const isSignedIn = async (host: AgentAppHost, id: AgentAppId): Promise<boolean> => (await checkAgentApp(host, id)) === 'signed-in';
+
+/** Claude's connector is taken out by the person, on the page Remove opens. */
+export async function removeAgentApp(host: AgentAppHost, id: AgentAppId, options: { wasRevoked?: boolean } = {}): Promise<AgentAppResult> {
+  const entry = entryFor(host, id);
+  if (entry === 'unreadable') return failed(host, id, 'unreadable');
+  const record = readRecord(host, id);
+  const rules = record.rules ?? [];
+  if (rules.some((rule) => !readJsonObject(rule.path).ok)) return failed(host, id, 'unreadable');
+  return guarded(host, id, async () => {
+    host.stopSignIn(id);
+    if (entry === 'foreign') return removeRules(host, id, rules) ? { ok: true, row: agentAppRow(host, id) } : failed(host, id, 'unreadable');
+    switch (id) {
+      case 'claude-code': {
+        if (isOurs(entry) || record.replaced !== undefined) {
+          if (host.find('claude') === undefined) return failed(host, id, 'not-installed');
+          if (entry === 'current' && (await isSignedIn(host, id)) && (await host.run('claude', ['mcp', 'logout', SERVER_NAME])).code !== 0) return failed(host, id, 'cli-failed');
+          if (isOurs(entry) && (await host.run('claude', ['mcp', 'remove', '--scope', 'user', SERVER_NAME])).code !== 0) return failed(host, id, 'cli-failed');
+          if (!(await restoreClaudeCode(host))) return failed(host, id, 'cli-failed');
+        }
+        host.signIns.revoke(id);
+        break;
+      }
+      case 'codex': {
+        if (isOurs(entry)) {
+          if (host.find('codex') === undefined) return failed(host, id, 'not-installed');
+          if (entry === 'current' && (await isSignedIn(host, id)) && (await host.run('codex', ['mcp', 'logout', SERVER_NAME])).code !== 0) return failed(host, id, 'cli-failed');
+          if ((await host.run('codex', ['mcp', 'remove', SERVER_NAME])).code === 0) return failed(host, id, 'cli-failed');
+        }
+        restoreCodex(host, agentAppPaths(host.places).codexConfig);
+        host.signIns.revoke(id);
+        break;
+      }
+      case 'claude-desktop':
+        clearDesktopBridge(host);
+        updateRecord(host, id, dropConnector);
+        if (record.connector !== undefined || entry === 'none' || options.wasRevoked === true) await host.open(CLAUDE_CONNECTORS);
+        break;
+      case 'antigravity':
+        if (!removeAntigravity(host, entry, record.replaced)) return failed(host, id, 'unreadable');
+        break;
+    }
+    if (!removeRules(host, id, rules)) return failed(host, id, 'unreadable');
+    return removed(host, id);
+  });
+}

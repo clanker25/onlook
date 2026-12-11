@@ -1,0 +1,215 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { peekLinesForTesting, recordLinesForTesting, resetLogForTesting } from '../log/index.js';
+import { agentSignIns, answerPrinted, appFolders, authorizeUrlIn, childEnv, cliArgs, localSignInsOf, placesFor, scratchClaude, signInBook, signInOutputTail, spawnSignIn } from './agent-app-host.js';
+import { CLAUDE_CODE_CLIENT, CODEX_CLIENT, type Approval } from './local-auth.js';
+
+describe('a sign-in that waits on the browser', () => {
+  test('keeps its input open, so the CLI never reads an end of input while it waits', () => {
+    const child = spawnSignIn(process.execPath, ['-e', ''], { cwd: tmpdir(), env: { HOME: homedir() } }) as ChildProcess;
+    expect(child.stdin).not.toBeNull();
+    child.kill();
+  });
+});
+
+describe('the sign-in address a CLI printed', () => {
+  const origin = 'http://127.0.0.1:47820';
+  const url = `${origin}/authorize?response_type=code&client_id=https%3A%2F%2Fclaude.ai%2Foauth%2Fclaude-code-client-metadata&state=s1`;
+
+  test('is found once printed in full, inside a terminal link or on its own line', () => {
+    expect(authorizeUrlIn(`Open this link:\r\n${url}\r\nPaste the URL:`, origin)).toBe(url);
+    expect(authorizeUrlIn(`\u001b]8;;${url}\u0007Open\u001b]8;;\u0007`, origin)).toBe(url);
+  });
+
+  test('is not read while it is still arriving, or when it is another server’s', () => {
+    expect(authorizeUrlIn(`Open this link:\r\n${url}`, origin)).toBeUndefined();
+    expect(authorizeUrlIn(`${url.replace('47820', '47821')}\n`, origin)).toBeUndefined();
+  });
+});
+
+describe('answering a printed sign-in', () => {
+  test('types the answer at the CLI’s prompt in the terminal Onlook holds, once', async () => {
+    const typed: string[] = [];
+    const asked: string[] = [];
+    const auth = {
+      completeDirect: (url: string, _origin: string, type?: (answer: string) => void) => {
+        asked.push(url);
+        type?.('http://127.0.0.1:5555/callback?code=c&state=s1');
+        return Promise.resolve({ ok: true, delivered: 'terminal' as const });
+      },
+    };
+    const watch = answerPrinted('codex', { url: 'http://127.0.0.1:47820/mcp', auth }, { write: (data) => typed.push(data) });
+    const printed = 'Open:\r\nhttp://127.0.0.1:47820/authorize?client_id=x&state=s1\r\nCallback URL (input hidden): ';
+    watch(printed);
+    watch(`${printed}more`);
+    await Promise.resolve();
+    expect(asked).toEqual(['http://127.0.0.1:47820/authorize?client_id=x&state=s1']);
+    expect(typed).toEqual(['http://127.0.0.1:5555/callback?code=c&state=s1\r']);
+  });
+});
+
+describe('what the local server approved, as agent apps read it', () => {
+  const approval = (clientId: string, label: string): Approval => ({ clientId, label, isSelfNamed: false, approvedAt: 1 });
+  const auth = (approvals: Approval[]) => {
+    const revoked: string[] = [];
+    const expected: string[] = [];
+    return {
+      approvals: () => approvals.filter((item) => !revoked.includes(item.clientId)),
+      revoke: (clientId: string) => {
+        revoked.push(clientId);
+        return true;
+      },
+      expectConnect: (clientId: string) => {
+        expected.push(clientId);
+      },
+      revoked,
+      expected,
+    };
+  };
+
+  test('an app is approved through its own client, and revoking it revokes only that client', () => {
+    const local = auth([approval(CLAUDE_CODE_CLIENT, 'Claude Code'), approval('local-abc', 'Zed')]);
+    const signIns = localSignInsOf(local);
+    expect([signIns.isApproved('claude-code'), signIns.isApproved('codex')]).toEqual([true, false]);
+    signIns.revoke('claude-code');
+    expect(local.revoked).toEqual([CLAUDE_CODE_CLIENT]);
+    signIns.expectConnect('codex');
+    expect(local.expected).toEqual([CODEX_CLIENT]);
+  });
+
+  test('Settings hears each approval with the app it belongs to, when it has a row', () => {
+    expect(agentSignIns(auth([approval(CODEX_CLIENT, 'Codex'), { ...approval('local-abc', 'Zed'), isSelfNamed: true }]))).toEqual([
+      { clientId: CODEX_CLIENT, name: 'Codex', isSelfNamed: false, approvedAt: 1, app: 'codex' },
+      { clientId: 'local-abc', name: 'Zed', isSelfNamed: true, approvedAt: 1 },
+    ]);
+    expect(agentSignIns(undefined)).toEqual([]);
+  });
+});
+
+describe('what a sign-in printed', () => {
+  test('keeps its last lines for the log, without terminal codes, addresses or the home folder', () => {
+    const home = join(tmpdir(), 'person');
+    const printed = `^D\b\b\u001b[0m\u001b]8;;https://mcp.example.com/authorize?state=secret\u0007Open this link\u001b]8;;\u0007\r\nWaiting for authorization…\r\n\u001b[31mCouldn’t read ${home}/.claude.json\u001b[39m\r\n`;
+    expect(signInOutputTail(printed, home)).toBe('Waiting for authorization… / Couldn’t read ~/.claude.json');
+    expect(signInOutputTail('see https://example.com/x?code=1 now', '')).toBe('see <url> now');
+  });
+});
+
+describe('the sign-ins Onlook started', () => {
+  test('one that could not start is no longer running, and is heard as ended', async () => {
+    const ended: string[] = [];
+    const book = signInBook((id, code) => ended.push(`${id} ${String(code)}`));
+    const code = await book.start('codex', spawn(join(tmpdir(), 'no-such-cli-for-agent-apps'), [], { stdio: 'ignore' }), 'mcp add');
+    expect(code).toBe(127);
+    expect(book.has('codex')).toBe(false);
+    expect(ended).toEqual(['codex 127']);
+  });
+
+  test('one that exits on its own is heard as ended; one stopped is not', async () => {
+    const ended: string[] = [];
+    const book = signInBook((id, code) => ended.push(`${id} ${String(code)}`));
+    expect(await book.start('claude-code', spawn(process.execPath, ['-e', ''], { stdio: 'ignore' }), 'mcp login')).toBe(0);
+    const stopped = book.start('codex', spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], { stdio: 'ignore' }), 'mcp login');
+    expect(book.has('codex')).toBe(true);
+    book.stop('codex');
+    await stopped;
+    expect(book.has('codex')).toBe(false);
+    expect(ended).toEqual(['claude-code 0']);
+  });
+
+  test('one that quits without signing in is heard as exited, with its code', async () => {
+    const ended: string[] = [];
+    const book = signInBook((id, code, cause) => ended.push(`${id} ${String(code)} ${cause}`));
+    expect(await book.start('claude-code', spawn(process.execPath, ['-e', 'process.exit(1)'], { stdio: 'ignore' }), 'mcp login')).toBe(1);
+    expect(ended).toEqual(['claude-code 1 exited']);
+  });
+
+  test('one still waiting when its time runs out is stopped and heard as timed out', async () => {
+    const ended: string[] = [];
+    const book = signInBook((id, _code, cause) => ended.push(`${id} ${cause}`), { timeoutMs: 50 });
+    await book.start('codex', spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], { stdio: 'ignore' }), 'mcp login');
+    expect(book.has('codex')).toBe(false);
+    expect(ended).toEqual(['codex timed-out']);
+  });
+
+  test('what it printed last reaches the local log, including what a process it left behind printed after it exited', async () => {
+    recordLinesForTesting();
+    try {
+      const book = signInBook(() => {}, { home: '' });
+      const late = "setTimeout(() => process.stdout.write('Authorization timed out\\n'), 200)";
+      const parent = `require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(late)}], { stdio: 'inherit' }); process.stdout.write('Opening the browser\\n'); process.exit(0);`;
+      const child = spawn(process.execPath, ['-e', parent], { stdio: ['ignore', 'pipe', 'pipe'] });
+      await book.start('claude-code', child, 'mcp login');
+      const line = peekLinesForTesting().find((item) => item.msg === 'agent app sign-in ended');
+      expect(line?.['stdout']).toBe('Opening the browser / Authorization timed out');
+    } finally {
+      resetLogForTesting();
+    }
+  });
+
+  test('one that ignores the stop when its time runs out is killed, and still heard as timed out', async () => {
+    const ended: string[] = [];
+    const book = signInBook((id, _code, cause) => ended.push(`${id} ${cause}`), { timeoutMs: 50, killGraceMs: 50 });
+    const stubborn = "process.on('SIGTERM', () => {}); setTimeout(() => {}, 10000);";
+    const child = spawn(process.execPath, ['-e', stubborn], { stdio: 'ignore' });
+    await new Promise((resolve) => { setTimeout(resolve, 20); });
+    await book.start('codex', child, 'mcp login');
+    expect(ended).toEqual(['codex timed-out']);
+  });
+});
+
+describe('a scratch home for agent apps', () => {
+  const before = process.env['STUDIO_AGENT_APPS_HOME'];
+  afterEach(() => {
+    if (before === undefined) delete process.env['STUDIO_AGENT_APPS_HOME'];
+    else process.env['STUDIO_AGENT_APPS_HOME'] = before;
+  });
+  const shell = { HOME: homedir(), CLAUDE_CONFIG_DIR: '/person/claude', CODEX_HOME: '/person/codex', PATH: '/usr/bin' };
+
+  test('is the only place Onlook reads and writes, whatever the shell names', () => {
+    process.env['STUDIO_AGENT_APPS_HOME'] = '/scratch/apps-home';
+    const places = placesFor(shell);
+    expect(places).toEqual({ home: '/scratch/apps-home' });
+    const env = childEnv(shell, places);
+    expect(env['HOME']).toBe('/scratch/apps-home');
+    expect(env['CLAUDE_CONFIG_DIR']).toBeUndefined();
+    expect(env['CODEX_HOME']).toBeUndefined();
+    expect(appFolders(places.home)).toEqual(['/scratch/apps-home/Applications']);
+  });
+
+  test('signs nothing in or out and checks no sign-in, since the CLIs keep those in the Keychain', () => {
+    for (const act of ['login', 'logout', 'get', 'list']) expect(cliArgs('claude', ['mcp', act, 'onlook'], true)).toBeUndefined();
+    for (const act of ['login', 'logout', 'list']) expect(cliArgs('codex', ['mcp', act, 'onlook'], true)).toBeUndefined();
+    expect(cliArgs('claude', ['mcp', 'add', '--scope', 'user', 'onlook', 'https://x'], true)).toEqual(['mcp', 'add', '--scope', 'user', 'onlook', 'https://x']);
+  });
+
+  test('runs only the STUDIO_CLAUDE_BIN stand-in for Claude Code, never the machine’s Claude CLI', () => {
+    const stub = process.env['STUDIO_CLAUDE_BIN'];
+    try {
+      delete process.env['STUDIO_CLAUDE_BIN'];
+      expect(scratchClaude()).toBeUndefined();
+      process.env['STUDIO_CLAUDE_BIN'] = '/scratch/claude-shim/claude.mjs';
+      expect(scratchClaude()).toBe('/scratch/claude-shim/claude.mjs');
+    } finally {
+      if (stub === undefined) delete process.env['STUDIO_CLAUDE_BIN'];
+      else process.env['STUDIO_CLAUDE_BIN'] = stub;
+    }
+  });
+
+  test('keeps the sign-in Codex’s add starts in a file under that folder', () => {
+    expect(cliArgs('codex', ['mcp', 'add', 'onlook', '--url', 'https://x'], true)).toEqual(['-c', 'mcp_oauth_credentials_store="file"', 'mcp', 'add', 'onlook', '--url', 'https://x']);
+    expect(cliArgs('codex', ['mcp', 'get', 'onlook', '--json'], true)).toEqual(['-c', 'mcp_oauth_credentials_store="file"', 'mcp', 'get', 'onlook', '--json']);
+  });
+
+  test('absent, the person’s own home, config folders and /Applications are used', () => {
+    delete process.env['STUDIO_AGENT_APPS_HOME'];
+    const places = placesFor(shell);
+    expect(places.home).toBe(homedir());
+    expect(places.codexHome).toBe('/person/codex');
+    expect(childEnv(shell, places)['CODEX_HOME']).toBe('/person/codex');
+    expect(appFolders(places.home)).toContain('/Applications');
+    expect(cliArgs('codex', ['mcp', 'logout', 'onlook'], false)).toEqual(['mcp', 'logout', 'onlook']);
+  });
+});
