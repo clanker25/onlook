@@ -1,0 +1,32 @@
+# github
+
+- From `github.waiting.body`: The organization approves access on GitHub, in the browser. When the person comes back to this screen, Onlook checks again by itself.
+- From `github.approval.body`: One dialog, one word for GitHub's access: the same word in every `github.*` sentence that mentions access or permissions.
+- From `github.tokenLifetime`: GitHub did not hand Onlook the short-lived access it needs; to the person this is a connection to GitHub that did not work, worth trying again later.
+- From `github.existing`: The subject is the repository the person chose: it is already cloned on this computer, so the existing Workspace opens instead.
+- From `github.error.destination`: The picker offers no place to save, so the folder is Onlook's own, and the person's only move is to try again.
+- From `github.error.existing`: Onlook could not read which projects are already on this computer, so it cannot say whether this repository is one of them. Nothing was cloned.
+- From `github.error.cleanup`: The clone failed and its half-finished copy could not be removed. Nothing is asked of the person: Onlook removes it the next time it opens.
+- From `github.repositories`: The name of the repository list itself, read aloud when the keyboard reaches it. Not a heading on screen.
+- From `github.cloneProgress`: The name of the progress bar, read aloud and never shown. It names what the bar measures, since “Cloning…” is already on screen above it.
+- From `github.access`: The button opens GitHub in the browser, where the person chooses which repositories Onlook can see. The same button appears on the connection screen, after a failed clone and at the end of the list.
+- From `github.connect.body` and `github.noConnection`: Someone may read these after leaving the import half-finished, so they say where the person stands and what pressing the button does.
+- From `github.slow`: The clone is healthy, only big. It appears after a few seconds and never replaces a failure message.
+- From `github.accountChanged`: The account signed in to Onlook changed while a clone was running, so that clone is gone and its repository is not this account's to list. It is shown only to the account that replaced the one whose clone stopped, over whatever the picker shows them, and stays there until they press something; what to do next is already on that screen, so the line only says what happened.
+- From `github.blocked.sso` and `github.blocked.approval`: Organization policy blocks the clone itself, unlike `github.archived`, which only warns. The labels sit at a row's right edge and stay short.
+- From `github.import`: The dialog's title.
+- From `github.archived.body`: Archived repositories remain cloneable. GitHub prevents pushing changes; this is not an import failure.
+- From `github.open`: The action is "Open project" for a repository already on this computer, not another clone.
+- From `github.ready`: A notification names the repository when its new Project has finished getting started. Keep `{repository}` unchanged.
+- From `github.project.*`: These are outcomes of GitHub actions in a Project, not clone results. Each code has its own message, including each reason access is unavailable. Keep the reason and the next step distinct. Messages contain no repository names, credentials, paths or raw errors.
+- From `github.project.created`, `github.project.pushed`, `github.project.pulled` and `github.project.fetched`: Report only the completed action. Fetch downloads changes without changing the Project’s files. A created pull request’s number and link are separate data, not placeholders in its message.
+- From `github.project.no_changes`: There are no new commits to include in a pull request, not necessarily no uncommitted edits. The next step is advice, not permission for the Onlook Agent to commit.
+- From `github.project.open_pr`, `github.project.nothing_to_publish` and `github.project.needs_attention`: These are short labels for the same button. Open PR includes the GitHub pull request number and opens that pull request. Keep the explanation of a refusal or of missing commits in the separate tooltip.
+- From `github.project.push_branch`: The menu action pushes the current branch, not necessarily the base branch or main.
+- From `github.project.disconnected`, `github.project.revoked`, `github.project.expired` and `github.project.missing_scopes`: Recovery uses the connected GitHub account in Connections. Never direct the person to command-line sign-in or another account’s credentials. Keep the Connections label consistent with `github.settings`.
+- From `github.project.pull_refused`: The pull could not complete safely. Do not claim a merge conflict occurred or recommend discarding changes, resetting or force-pushing.
+- From `github.project.not_offered`: The connected Project is valid, but this version’s GitHub provider does not support the requested operation. Recovery is checking for an Onlook update, not reconnecting or changing Projects.
+- From `github.project.git_unavailable`: GitHub could not provide the Git transport for this action. This says nothing about whether Git is installed on the person’s computer.
+- From `github.project.provider_unavailable` and `github.project.cancelled`: A push or pull request may already have completed on GitHub. Ask the person to check GitHub before retrying; never imply the remote action was rolled back or did not happen.
+- From `github.project.prompt.*`: These are requests sent to the Onlook Agent in the person’s voice. Preserve the exclusive use of `github_project`, the prohibition on `gh`, other tools and other credentials for GitHub actions, and the instruction to stop if the tool cannot complete the action. Creating a commit is allowed only when the person’s existing request asks for it. Keep tool names unchanged. `{base}` is a Git branch name: the pull request’s destination or the branch to pull from.
+- From `github.project.prompt.upload-changes`: This action explicitly asks the Onlook Agent to commit, then push. Local committing is allowed; the push must use `github_project` exclusively. This is a complete request, never assembled from translated sentences. The create-pr and push prompts do not authorize a commit by themselves.
